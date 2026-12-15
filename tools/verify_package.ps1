@@ -6,7 +6,7 @@ $manifest = Get-Content -LiteralPath (Join-Path $Root 'package-manifest.json') -
 if ($manifest.product -ne 'Simple Voice' -or $manifest.platform -ne 'windows-x64') { throw 'Unexpected package identity.' }
 $seen = @{}
 $checked = @{}
-$binaries = @('voiceime_engine.exe','voiceime_model_worker.exe','voiceime_tsf.dll','voiceime_register.exe')
+$binaries = @('voiceime_engine.exe','voiceime_model_worker.exe','voiceime_inference.exe','voiceime_tsf.dll','voiceime_register.exe')
 $uninstallFiles = @('voiceime_register.exe','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','tools/setup.ps1','tools/verify_package.ps1')
 foreach ($entry in $manifest.files) {
   if ([IO.Path]::IsPathRooted($entry.path) -or $entry.path.Contains(':')) { throw 'Invalid manifest path.' }
@@ -20,7 +20,10 @@ foreach ($entry in $manifest.files) {
       (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.sha256) { throw "Package integrity check failed: $($entry.path)" }
   $checked[$entry.path] = $true
 }
-$required = if ($ForUninstall) { $uninstallFiles } else { $binaries }
+$required = if ($ForUninstall) { $uninstallFiles } else {
+  $binaries + @('tools/dependencies.json','tools/prepare_inference.ps1','tools/download_models.ps1',
+                'licenses/LICENSE.llama.txt','licenses/LICENSE.transcribe.txt')
+}
 foreach ($name in $required) {
   if (-not $checked.ContainsKey($name)) { throw "Required package file missing from manifest: $name" }
 }

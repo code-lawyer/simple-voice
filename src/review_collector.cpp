@@ -122,7 +122,8 @@ std::string Example(const std::wstring& text,std::size_t start,std::size_t end) 
 }
 
 std::vector<ReviewWord> ExtractReviewWords(const Segmenter& segmenter,WordSource source,
-    const std::string& written,const std::string& recognized,const std::string& draft,bool short_retry) {
+    const std::string& written,const std::string& recognized,const std::string& draft,bool short_retry,
+    const std::string& preview) {
   const auto text=Utf8ToWide(written);
   auto pieces=Pieces(segmenter,text);
   if(source==WordSource::Voice && !recognized.empty()) {
@@ -132,8 +133,14 @@ std::vector<ReviewWord> ExtractReviewWords(const Segmenter& segmenter,WordSource
     if(short_retry) for(auto& p:recognized_pieces) p.reason|=ShortRecognitionRetried;
     if(!draft.empty() && ComparisonText(Utf8ToWide(draft))!=ComparisonText(original))
       MarkChanges(recognized_pieces,Pieces(segmenter,Utf8ToWide(draft)),DraftDiffers);
-    if(same) pieces=std::move(recognized_pieces);
-    else MarkChanges(pieces,recognized_pieces,UserEdited);
+    if(same && (preview.empty() || preview==recognized))pieces=std::move(recognized_pieces);
+    else if(preview.empty() || preview==recognized)MarkChanges(pieces,recognized_pieces,UserEdited);
+    else {
+      // Carry evidence only across unchanged tokens in the automatic pass.
+      auto displayed=Pieces(segmenter,Utf8ToWide(preview));
+      MarkChanges(displayed,recognized_pieces,0);
+      MarkChanges(pieces,displayed,UserEdited);
+    }
   }
   std::map<std::wstring,ReviewWord> words;
   std::set<std::pair<std::size_t,std::size_t>> occurrences;
@@ -202,11 +209,11 @@ ReviewCollector::~ReviewCollector() {
   if(worker_.joinable()) worker_.join();
 }
 void ReviewCollector::Submit(WordSource source,const std::string& text,const std::string& original,
-                             const std::string& draft,bool short_retry) {
+                             const std::string& draft,bool short_retry,const std::string& preview) {
   const auto epoch=lexicon_.ReviewEpoch();
   if(!epoch || text.empty()) return;
   const auto receipt=std::chrono::system_clock::now();
-  const auto bytes=text.size()+original.size()+draft.size();
+  const auto bytes=text.size()+original.size()+draft.size()+preview.size();
   std::lock_guard<std::mutex> lock(mutex_);
   if(stopping_) return;
   if(pending_.size()>=kMaxQueuedInputs || bytes>kMaxQueuedBytes-pending_bytes_) {
@@ -215,7 +222,7 @@ void ReviewCollector::Submit(WordSource source,const std::string& text,const std
   }
   try {
     if(!worker_.joinable()) worker_=std::thread(&ReviewCollector::Run,this);
-    pending_.push_back({source,{text,original,draft},receipt,epoch,short_retry});
+    pending_.push_back({source,{text,original,draft,preview},receipt,epoch,short_retry});
     pending_bytes_+=bytes;
   } catch(const std::exception&) {
     failed_=true;
@@ -255,7 +262,7 @@ void ReviewCollector::Run() {
       if(pending_.empty()) return;
       job=std::move(pending_.front());
       pending_.pop_front();
-      pending_bytes_-=job.text.written.size()+job.text.recognized.size()+job.text.draft.size();
+      pending_bytes_-=job.text.written.size()+job.text.recognized.size()+job.text.draft.size()+job.text.preview.size();
     }
     if(job.epoch!=lexicon_.ReviewEpoch()) continue;
     try {
@@ -264,7 +271,7 @@ void ReviewCollector::Run() {
       {
         // Release the three full texts before waiting for a busy database.
         const auto text=std::move(job.text);
-        words=ExtractReviewWords(*segmenter,job.source,text.written,text.recognized,text.draft,job.short_retry);
+        words=ExtractReviewWords(*segmenter,job.source,text.written,text.recognized,text.draft,job.short_retry,text.preview);
       }
       if(!StoreWhenAvailable(job,words)) { failed_=true; return; }
     } catch(...) {

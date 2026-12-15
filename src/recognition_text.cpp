@@ -7,6 +7,15 @@
 bool HasUnknownSpeech(const std::string& text) {
   return text.find("<unk>")!=std::string::npos || text.find("< unk >")!=std::string::npos;
 }
+bool HasMixedChineseEnglish(const std::string& text) {
+  bool chinese=false,english=false;
+  for(wchar_t ch:Utf8ToWide(text)) {
+    chinese|=ch>=0x3400 && ch<=0x9fff;
+    english|=(ch>=L'A' && ch<=L'Z') || (ch>=L'a' && ch<=L'z');
+    if(chinese && english)return true;
+  }
+  return false;
+}
 namespace {
 std::wstring Content(const std::wstring& text) {
   std::wstring result;

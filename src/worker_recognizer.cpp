@@ -100,18 +100,19 @@ class WorkerRecognizer final:public Recognizer {
     return changed;
   }
   std::string Partial() const override {std::lock_guard<std::mutex> lock(cache_mutex_);return partial_;}
-  std::string Finalize() override {
+  std::string Finalize(bool complete_capture) override {
     std::lock_guard<std::mutex> rpc_lock(rpc_mutex_);
-    const auto response=Request(model_worker::Finalize,{},120000);
+    const auto response=Request(model_worker::Finalize,complete_capture?"":"incomplete",120000);
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
-    partial_=response[0];original_=response[1];warning_=response[2];return partial_;
+    partial_=response[0];original_=response[1];warning_=response[2];diagnostics_=response[3];return partial_;
   }
   void Reset() override {
     std::lock_guard<std::mutex> rpc_lock(rpc_mutex_);
     Request(model_worker::Reset,{},15000);
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
-    partial_.clear();original_.clear();warning_.clear();
+    partial_.clear();original_.clear();warning_.clear();diagnostics_.clear();
   }
+  std::string Diagnostics() const override {std::lock_guard<std::mutex> lock(cache_mutex_);return diagnostics_;}
   std::string Original() const override {std::lock_guard<std::mutex> lock(cache_mutex_);return original_;}
   std::string TakeWarning() override {std::lock_guard<std::mutex> lock(cache_mutex_);std::string result;result.swap(warning_);return result;}
  private:
@@ -156,7 +157,8 @@ class WorkerRecognizer final:public Recognizer {
       if(model_worker::Fields(data,1,result)) {Cancel();throw std::runtime_error(result[0]);}
       fail("模型无法加载，请选择对应型号的完整模型文件夹。");
     }
-    if(response.operation!=operation || !model_worker::Fields(data,3,result))fail("模型进程返回格式不正确。");
+    const auto count=operation==model_worker::Finalize?4:3;
+    if(response.operation!=operation || !model_worker::Fields(data,count,result))fail("模型进程返回格式不正确。");
     return result;
   }
   HANDLE process_=nullptr,job_=nullptr,input_=nullptr,output_=nullptr;
@@ -167,7 +169,7 @@ class WorkerRecognizer final:public Recognizer {
   // Slow requests serialize independently from the text read by the UI thread.
   std::mutex rpc_mutex_;
   mutable std::mutex cache_mutex_;
-  std::string partial_,original_,warning_;
+  std::string partial_,original_,warning_,diagnostics_;
 };
 }
 std::unique_ptr<Recognizer> MakeWorkerRecognizer(const std::string& root,const ModelSettings& settings,

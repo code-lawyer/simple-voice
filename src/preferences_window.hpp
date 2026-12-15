@@ -119,6 +119,7 @@ class PreferencesWindow {
 
 class PreviewEditor {
  public:
+  bool Restored() const { return restored_; }
   ~PreviewEditor();
   void Open(const std::string& current,const std::string& original,std::function<void(std::string)> save,bool insert_uncertain=false);
   void Close();
@@ -129,6 +130,7 @@ class PreviewEditor {
   HFONT font_=nullptr;
   UINT dpi_=96;
   std::string original_;
+  bool restored_=false;
   std::function<void(std::string)> on_save_;
   void Layout();
   static LRESULT CALLBACK Proc(HWND,UINT,WPARAM,LPARAM);

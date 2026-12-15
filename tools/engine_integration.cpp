@@ -19,6 +19,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 
@@ -406,7 +407,8 @@ LRESULT WaitCaptured(HWND frame,std::size_t required) {
 
 std::string ConfirmPreview(Client& client,int timeout_ms=5000,
                            std::chrono::steady_clock::time_point* preview_at=nullptr, HWND frame=nullptr,
-                           std::chrono::steady_clock::time_point* visible_at=nullptr) {
+                           std::chrono::steady_clock::time_point* visible_at=nullptr,
+                           double* receipt_ms=nullptr) {
   client.Phase("3",timeout_ms);
   if(preview_at) *preview_at=std::chrono::steady_clock::now();
   std::wstring caption;
@@ -423,11 +425,67 @@ std::string ConfirmPreview(Client& client,int timeout_ms=5000,
     Require(IsWindowVisible(frame) && caption.find(L"待确认：")!=caption.npos,"pending preview is visible in the native overlay");
   }
   Require(client.Quiet(60),"a completed cold preview waits for explicit confirmation");
+  const auto confirmed=std::chrono::steady_clock::now();
   client.Send(MsgType::Enter);
   const auto text=client.Wait(MsgType::InsertText).text;
-  if(frame) Require(caption.find(Utf8ToWide(text))!=caption.npos,"visible preview matches the text sent on confirmation");
+  if(frame) {
+    const auto expected=L"待确认："+Utf8ToWide(text)+L"。";
+    const std::wstring footer=L"再次按 Enter 确认写入 · 右键编辑 / 复制 · Esc 取消";
+    bool exact=caption==expected+footer;
+    for(const auto* notice:{L"本次未纠错，已保留识别原文。",L"录音较短，首次识别为空，请核对重试得到的文字。",
+        L"长段语音缺少停顿，已分段校准。请编辑核对分段处，再确认写入。",
+        L"部分语音没有得到最终文字。请编辑核对，或取消后分段重录。"}) {
+      exact|=caption==expected+notice+L"\n"+footer;
+    }
+    Require(exact,"visible preview exactly matches text sent on confirmation");
+  }
   client.Phase("4");client.Send(MsgType::InsertResult,"ok");client.Phase("0");
+  if(receipt_ms)*receipt_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-confirmed).count();
   return text;
+}
+
+// One file per line so two independent builds can alternate on the same
+// machine without restarting the models. Only the isolated test host opens PCM.
+void ReplayStream(const std::filesystem::path& host,const std::filesystem::path& output) {
+  const auto data=output/("replay-"+std::to_string(GetCurrentProcessId()));
+  Host engine(host,data,L"model-cold-pcm");Client client(engine.Pipe());client.Phase("0");
+  const auto frame=engine.Window();
+  using Clock=std::chrono::steady_clock;
+  auto ms=[](auto delta){return std::chrono::duration<double,std::milli>(delta).count();};
+  std::string path;
+  while(std::getline(std::cin,path) && !path.empty()) {
+    const auto pcm=std::filesystem::u8path(path);
+    const auto bytes=std::filesystem::file_size(pcm);
+    Require(bytes>0 && !(bytes%2) && bytes<=2*kMaxRecordingSamples,"valid mono PCM16");
+    std::filesystem::copy_file(pcm,data/"capture.pcm",std::filesystem::copy_options::overwrite_existing);
+    const auto start=Clock::now();
+    client.Send(MsgType::StartListen);client.Phase("1");WaitCaptured(frame,1);
+    const auto first=Clock::now();
+    double draft=-1;
+    while(SendMessageW(frame,WM_APP+105,0,0)<static_cast<LRESULT>(bytes/2)) {
+      if(ms(Clock::now()-start)>5000+bytes/32)throw std::runtime_error("capture timeout");
+      if(draft<0) {
+        wchar_t title[4096]{};GetWindowTextW(frame,title,4096);
+        const auto colon=std::wstring_view(title).find(L'：');
+        const auto end=std::wstring_view(title).rfind(L'。');
+        if(IsWindowVisible(frame) && colon!=std::wstring_view::npos && end!=std::wstring_view::npos && end>colon+1) {
+          const auto shown=std::wstring_view(title).substr(colon+1,end-colon-1);
+          if(shown!=L"请开始说话" && shown!=L"收到采样后即可开始说话" &&
+             shown.find(L"可以继续说话")==shown.npos)draft=ms(Clock::now()-start);
+        }
+      }
+      Sleep(2);
+    }
+    const auto stop=Clock::now();
+    client.Send(MsgType::Enter);client.Phase("2");
+    Clock::time_point preview,visible;
+    double receipt=0;
+    const auto result=ConfirmPreview(client,30000,&preview,frame,&visible,&receipt);
+    std::printf("REPLAY\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%s\n",
+      ms(first-start),draft,ms(preview-stop),ms(visible-stop),receipt,result.c_str());
+    std::fflush(stdout);
+  }
+  engine.Stop();
 }
 
 void ColdCapture(const std::filesystem::path& host,const std::filesystem::path& output) {
@@ -572,6 +630,26 @@ void ColdCaptureReal(const std::filesystem::path& host,const std::filesystem::pa
     const auto rows=db.ReviewWords(ReviewFilter::All,"",20,0,std::time(nullptr));
     Require(!rows.empty() && rows.front().sources==static_cast<int>(WordSource::Voice),"successful replay produced local voice review evidence");
   }
+}
+
+void SmartPreview(const std::filesystem::path& host,const std::filesystem::path& root) {
+  Host engine(host,root/"smart-preview",L"smart-preview",L"我们先看方案。");
+  Client client(engine.Pipe());client.Phase("0");
+  for(bool restore:{true,false}) {
+    client.Send(MsgType::StartListen);client.Phase("1");
+    client.Send(MsgType::Enter);client.Phase("3");
+    Require(client.Quiet(80),"the checked correction waits for explicit confirmation");
+    if(restore) {
+      SendMessageW(engine.Window(),WM_COMMAND,7,0);client.Phase("3");
+      Require(client.Quiet(120),"restoring ASR does not run another correction or commit");
+    }
+    client.Send(MsgType::Enter);
+    const auto text=client.Wait(MsgType::InsertText).text;
+    Require(text==(restore?"嗯，我们先看方案。":"我们先看方案。"),
+            "restore is exact and scoped to one preview");
+    client.Phase("4");client.Send(MsgType::InsertResult,"ok");client.Phase("0");
+  }
+  engine.Stop();
 }
 
 void SevenDayReview(const std::filesystem::path& host,const std::filesystem::path& root) {
@@ -742,6 +820,7 @@ int main(int argc, char** argv) {
     GetModuleFileNameW(nullptr, own, MAX_PATH);
     const auto host = std::filesystem::path(own).parent_path() / "voiceime_engine_testhost.exe";
     const auto output = std::filesystem::absolute(argc > 1 ? argv[1] : "build/engine-integration");
+    if(argc==3 && std::string(argv[2])=="--replay-stream") {ReplayStream(host,output);return 0;}
     if(argc==4 && std::string(argv[2])=="--visible-trace") {
       ColdCaptureReal(host,output,argv[3],false,L"",true);return 0;
     }
@@ -759,6 +838,7 @@ int main(int argc, char** argv) {
       ColdCaptureReal(host,output,argv[3],!live,L"",false,collect,argc==6?std::clamp(std::stoi(argv[5]),1,50):1,hints);return 0;
     }
     if(argc<3 || std::string(argv[2])=="--seven-day-review") {
+      SmartPreview(host,output);
       SevenDayReview(host,output);
       if(argc>=3) return 0;
     }

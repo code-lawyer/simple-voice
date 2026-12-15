@@ -33,7 +33,7 @@ cmake -S . -B build-dev -G Ninja -DCMAKE_BUILD_TYPE=Release `
 
 ## 验证层次
 
-CTest 五组：单元/并发，模拟采音的真实引擎 IPC，真实 Windows TSF 隔离宿主，原生浮层稳定性，模型 worker 故障恢复。
+CTest 覆盖单元与并发、推理子进程故障、离线资源恢复、模拟采音的真实引擎 IPC、真实 Windows TSF 隔离宿主、原生浮层稳定性和模型 worker 故障恢复，共七组。
 不修改系统注册、生产词库或用户窗口。包括不安全改写、迁移/保留期限、拼音英语路由、
 组合光标、原生编辑器语音状态隔离、切换模型/取消迟到回调和写入断线保护。
 IPC v2 还覆盖连接身份、前台授权、话轮关联、跨应用确认和快捷键配置通知。
@@ -71,9 +71,17 @@ UI 工具测试键盘、分页、编辑/恢复、可访问性对象、长文本�
 附加 `--pinyin` 可在本工具的前台窗口核对拼音候选。
 不在本轮开发回归或 CI 中运行；不能把源码测试结果称为已安装版验证。
 
+### 长句识别与纠错
+
+内置 Qwen3 仅对不足 3.5 秒的独立短句尝试 GPU 识别。检测到中英混说或 GPU 识别失败时使用 CPU。长句及分段后的续段只用 CPU 定稿，4B 纠错仍可使用 GPU。诊断中 `asr` 表示直接采用 GPU 文字的段数与总段数，`polish` 表示纠错后端。
+
+录音时，长句等到已收到 600 毫秒停顿才提前解码，临近 15 秒分段上限时等实际切点。保留已采集的 200 毫秒尾音，80 毫秒短停顿预览只用于独立短句。手动停录直接处理已有音频。单段在停顿时已纠错且文字与最终原文完全相同，才能复用结果。
+
+4B 对不超过 30 个字符的输入最多等待 500 毫秒，更长的输入共用 1.5 秒预算。超时即保留原文。GPU 生成在词元边界检查取消标志，下一次使用前只轮询完成事件，丢弃迟到回复。取消 500 毫秒后仍无响应则回收进程。
+
 ## CI 与打包
 
-`.github/workflows/windows.yml` 使用 Windows 2022 + MSYS2 UCRT64，执行构建、五组 CTest、
+`.github/workflows/windows.yml` 使用 Windows 2022 + MSYS2 UCRT64，执行构建、七组 CTest、
 原生控件检查及包生成。手动 workflow_dispatch 可勾选真实模型加载/样本 smoke。
 推送或打开 Pull Request 会触发工作流，构建与测试结果见 [GitHub Actions](https://github.com/code-lawyer/simple-voice/actions/workflows/windows.yml)。
 CI 使用固定哈希的 SDK，MSYS2 编译器跟随软件包仓库版本，二进制字节可能随工具链而异。
@@ -82,7 +90,7 @@ CI 使用固定哈希的 SDK，MSYS2 编译器跟随软件包仓库版本，二�
 ./tools/package.ps1 -BuildDir build -OutputDir dist/rc
 ```
 
-版本取自 `src/product.hpp`，四份 PE 版本必须一致（引擎、模型 worker、TSF DLL、注册助手）。公开词表按 `rime-data/SHA256SUMS`
+版本取自 `src/product.hpp`，五份 PE 版本必须一致（引擎、模型 worker、推理子进程、TSF DLL、注册助手）。公开词表按 `rime-data/SHA256SUMS`
 逐文件校验后打包；其余采用明确白名单。模型、SDK、测试程序、个人数据和本机原始日志不进入 ZIP。
 包内 `package-manifest.json` 记录每个文件的 SHA-256；ZIP 另附 `.sha256`。
 

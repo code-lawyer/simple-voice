@@ -15,6 +15,9 @@ void ModelDownloadUsesCuratedIdAndCanBeCancelled() {
   std::atomic<bool> cancel{false};std::wstring message;
   CHECK(DownloadModel(root.wstring(),(root/L"data").wstring(),SpeechModel::SenseVoice,cancel,message));
   CHECK(message==L"sensevoice");
+  {std::ofstream out(script);out<<"param([string]$Root,[switch]$InferenceOnly,[string]$StatusFile)\nif(!$InferenceOnly){exit 9}\n[IO.File]::WriteAllText($StatusFile,'resumed')\nexit 0\n";}
+  CHECK(DownloadModel(root.wstring(),root.wstring(),SpeechModel::Qwen3,cancel,message,true));
+  CHECK(message==L"resumed");
   {std::ofstream out(script);out<<"param([string]$Root,[string]$OnlyModel,[string]$StatusFile)\nStart-Sleep -Seconds 60\n[IO.File]::WriteAllText($StatusFile,'finished')\n";}
   auto result=std::async(std::launch::async,[&]{return DownloadModel(root.wstring(),(root/L"data").wstring(),SpeechModel::Whisper,cancel,message);});
   std::this_thread::sleep_for(std::chrono::milliseconds(150));cancel=true;

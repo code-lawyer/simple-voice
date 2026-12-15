@@ -12,7 +12,12 @@ struct AudioSegment { std::size_t offset,count; bool forced; };
 class SpeechPause {
  public:
   static constexpr std::size_t rate=16000,frame=rate/50,tail=rate/5;
-  static constexpr std::size_t short_limit=6*rate;
+  static constexpr std::size_t direct_limit=7*rate/2,short_limit=6*rate;
+  static constexpr std::size_t split_silence=rate*3/5,segment_limit=15*rate;
+  // A residual after a split is part of the long recording.
+  static constexpr bool CanAccelerate(std::size_t samples,std::size_t earlier_segments) {
+    return !earlier_segments && samples && samples<direct_limit;
+  }
 
   static bool Quiet(const std::int16_t* data,std::size_t count) {
     std::int64_t energy=0;
@@ -25,11 +30,11 @@ class SpeechPause {
   }
 
   std::size_t Scan(const std::vector<std::int16_t>& pcm,std::size_t confirmed_speech) {
-    while(cursor_+frame<=std::min(pcm.size(),15*rate)) {
+    while(cursor_+frame<=std::min(pcm.size(),segment_limit)) {
       if(!Quiet(pcm.data()+cursor_,frame)) {
         // A resumed phrase confirms the earlier pause. Give short phrases and
         // brief hesitations their full joint context until the actual stop.
-        if(!pending_cut_ && last_sound_>=short_limit && cursor_-last_sound_>=rate*3/5) {
+        if(!pending_cut_ && last_sound_>=short_limit && cursor_-last_sound_>=split_silence) {
           pending_cut_=last_sound_+tail;
           resumed_at_=cursor_;
         }
@@ -41,14 +46,20 @@ class SpeechPause {
   }
 
   std::size_t PendingCut() const { return pending_cut_; }
+  // Only enqueue a long provisional decode after an actual pause. Near
+  // the segment cap wait for the selected cut. Manual stop bypasses this.
+  bool StablePause() const {
+    return !pending_cut_ && last_sound_ && cursor_>=last_sound_+split_silence &&
+           cursor_+split_silence<segment_limit;
+  }
   std::size_t PreviewEnd() const {
     return !pending_cut_ && last_sound_ && last_sound_+tail>=rate && cursor_>=last_sound_+tail ? last_sound_+tail : 0;
   }
-  // A short utterance can start a provisional decode before the regular
-  // 200 ms pause. Its boundary moves as soon as any later frame carries sound.
+  // Keep the regular 200 ms of captured tail for long phrases. Replacing
+  // a faint ending with zeros too early can drop a final digit.
   std::size_t ShortPreviewEnd() const {
     constexpr auto quiet=4*frame;
-    return !pending_cut_ && last_sound_>=rate*5/2 && last_sound_<short_limit &&
+    return !pending_cut_ && last_sound_>=rate*5/2 && last_sound_+quiet<direct_limit &&
            cursor_>=last_sound_+quiet ? last_sound_+quiet : 0;
   }
   bool QuietRemainder(const std::vector<std::int16_t>& pcm) const {
@@ -89,7 +100,7 @@ inline bool ShortVoicedRegion(const std::vector<std::int16_t>& pcm, std::size_t&
 // Each sample belongs to exactly one segment. Short bounded segments avoid
 // long-form ASR omissions; cuts prefer the quietest 20 ms in the last 5 s.
 inline std::vector<AudioSegment> SegmentAudio(const std::vector<std::int16_t>& samples) {
-  constexpr std::size_t rate=16000,limit=15*rate,window=rate/50,step=rate/100;
+  constexpr std::size_t rate=SpeechPause::rate,limit=SpeechPause::segment_limit,window=rate/50,step=rate/100;
   std::vector<AudioSegment> result;
   for(std::size_t start=0;start<samples.size();) {
     std::size_t end=std::min(start+limit,samples.size()); bool forced=false;

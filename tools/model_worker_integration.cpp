@@ -24,6 +24,14 @@ void RealPrivatePipesRoundTrip() {
   r->Reset();const std::int16_t audio[320]={1234};r->AcceptAudio(audio,320);
   CHECK(r->Partial()=="测试草稿");CHECK(r->Finalize()=="测试最终文本");
   CHECK(r->Original()=="测试最终文本");r->Reset();CHECK(r->Partial().empty());
+  r=Start("corrected");
+  CHECK(r && r->Finalize()=="我们先看方案。" && r->Original()=="嗯，我们先看方案。");
+  CHECK(r && r->Diagnostics()=="gpu accepted");
+  if(r) {
+    r->Reset();CHECK(r->Diagnostics().empty());
+    CHECK(r->Finalize(false)=="嗯，我们先看方案。");
+    CHECK(r->TakeWarning()==kIncompleteCaptureWarning);
+  }
 }
 void DraftWorksWhileFinalModelLoads() {
   Fixture("staged");std::string error;

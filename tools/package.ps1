@@ -30,7 +30,7 @@ function Copy-PackageFile([string]$From, [string]$Relative) {
 try {
   New-Item -ItemType Directory -Path $package | Out-Null
 
-  foreach ($file in @('voiceime_engine.exe','voiceime_model_worker.exe','voiceime_register.exe','voiceime_tsf.dll')) {
+  foreach ($file in @('voiceime_engine.exe','voiceime_model_worker.exe','voiceime_inference.exe','voiceime_register.exe','voiceime_tsf.dll')) {
     $path = Join-Path $build $file
     $info = (Get-Item -LiteralPath $path).VersionInfo
     if ($info.ProductName -ne 'Simple Voice' -or $info.FileVersion -ne $version) { throw "Unexpected product/version: $file" }
@@ -67,11 +67,14 @@ try {
   foreach ($file in @('install.cmd','uninstall.cmd','check.cmd','START-HERE.txt','qwen-cpu.conf')) {
     Copy-PackageFile (Join-Path $source "packaging/$file") $file
   }
-  foreach ($file in @('setup.ps1','download_models.ps1','dependencies.json','verify_package.ps1','upgrade_status.ps1')) {
+  foreach ($file in @('setup.ps1','download_models.ps1','prepare_inference.ps1','dependencies.json','verify_package.ps1','upgrade_status.ps1')) {
     Copy-PackageFile (Join-Path $source "tools/$file") "tools/$file"
   }
   foreach ($file in Get-ChildItem -LiteralPath (Join-Path $source 'licenses') -Filter '*.txt' -File) {
     Copy-PackageFile $file.FullName ("licenses/" + $file.Name)
+  }
+  foreach ($file in @('LICENSE.llama','LICENSE.transcribe')) {
+    Copy-PackageFile (Join-Path $source "third_party/inference/$file") "licenses/$file.txt"
   }
   foreach ($skin in @('titanium','daylight','deep-space')) {
     foreach ($kind in @('voice','candidate')) {

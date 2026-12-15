@@ -9,6 +9,10 @@
 #include <ctime>
 
 void RecognitionFormattingPreservesInformation() {
+  CHECK(HasMixedChineseEnglish("请检查英文短语。Hello world"));
+  CHECK(HasMixedChineseEnglish("API 返回了 3 个结果。"));
+  CHECK(!HasMixedChineseEnglish("下午3点开会。"));
+  CHECK(!HasMixedChineseEnglish("Hello world."));
   CHECK(SameShortRecognition(" Nine. ","9"));
   CHECK(SameShortRecognition("零。","Zero."));
   CHECK(!SameShortRecognition("1.5","15"));
@@ -63,15 +67,69 @@ void AudioReadinessAndChunkingProtectBoundaries() {
   for(std::size_t i=2000;i<5200;++i)
     samples[i]=static_cast<std::int16_t>(4000*std::sin(i*2*3.14159265/80));
   CHECK(ShortVoicedRegion(samples,begin,end));
+  constexpr auto rate=SpeechPause::rate;
+  CHECK(SpeechPause::CanAccelerate(7*rate/2-1,0));
+  CHECK(!SpeechPause::CanAccelerate(7*rate/2,0));
+  CHECK(!SpeechPause::CanAccelerate(8*rate,0));
+  CHECK(!SpeechPause::CanAccelerate(0,0));
+  CHECK(!SpeechPause::CanAccelerate(rate/2,1));
+  CHECK(!SpeechPause::CanAccelerate(2*rate,2));
+  {
+    // A hesitation must not start long-phrase recognition.
+    SpeechPause tail;
+    std::vector<std::int16_t> audio(8*rate,1200);
+    audio.insert(audio.end(),SpeechPause::tail,0);
+    CHECK(!tail.Scan(audio,0) && tail.PreviewEnd()==audio.size());
+    CHECK(!tail.StablePause());
+    audio.insert(audio.end(),SpeechPause::frame,900);
+    CHECK(!tail.Scan(audio,0) && !tail.PreviewEnd() && !tail.StablePause());
+    audio.insert(audio.end(),rate*3/5-SpeechPause::frame,0);
+    CHECK(!tail.Scan(audio,0) && tail.PreviewEnd() && !tail.StablePause());
+    audio.insert(audio.end(),SpeechPause::frame,0);
+    CHECK(!tail.Scan(audio,0) && tail.PreviewEnd() && tail.StablePause());
+    audio.insert(audio.end(),SpeechPause::frame,1100);
+    CHECK(!tail.Scan(audio,0) && tail.PendingCut() && !tail.StablePause());
+  }
+  {
+    // Near 15 s the segmenter may recenter a pause before the live
+    // decoder has confirmed the resumed words. Do not decode both cuts.
+    SpeechPause edge;
+    std::vector<std::int16_t> audio(14*rate,1200);
+    audio.insert(audio.end(),rate*3/5,0);
+    CHECK(!edge.Scan(audio,0) && !edge.StablePause());
+    const auto provisional=edge.PreviewEnd();
+    CHECK(provisional==14*rate+SpeechPause::tail);
+    audio.insert(audio.end(),rate/10,0);
+    audio.resize(15*rate+SpeechPause::frame,900);
+    CHECK(!edge.Scan(audio,0) && edge.PendingCut()==provisional && !edge.StablePause());
+    const auto parts=SegmentAudio(audio);
+    CHECK(parts.size()==2 && !parts[0].forced && parts[0].count!=provisional);
+    CHECK(parts[0].count+parts[1].count==audio.size());
+  }
+  {
+    // The 80 ms shortcut is for independent short phrases only. A
+    // low-energy consonant in the next 120 ms still belongs to the PCM.
+    for(const auto count : {7*rate/2-5*SpeechPause::frame,7*rate/2-4*SpeechPause::frame,5*rate}) {
+      SpeechPause ending;
+      std::vector<std::int16_t> audio(count,1200);
+      audio.insert(audio.end(),4*SpeechPause::frame,20);
+      CHECK(!ending.Scan(audio,0) && !ending.PreviewEnd());
+      CHECK(ending.ShortPreviewEnd()==(audio.size()<7*rate/2?audio.size():0));
+      audio.insert(audio.end(),SpeechPause::tail-4*SpeechPause::frame,30);
+      CHECK(!ending.Scan(audio,0) && ending.PreviewEnd()==audio.size());
+      if(count+4*SpeechPause::frame>=7*rate/2)CHECK(!ending.ShortPreviewEnd());
+    }
+  }
   SpeechPause pause;
   std::vector<std::int16_t> speech(5*SpeechPause::rate,1500);
   CHECK(!pause.Scan(speech,0) && !pause.PreviewEnd());
   speech.insert(speech.end(),3*SpeechPause::frame,0);
   CHECK(!pause.Scan(speech,0) && !pause.ShortPreviewEnd());
   speech.insert(speech.end(),SpeechPause::frame,0);
-  CHECK(!pause.Scan(speech,0) && pause.ShortPreviewEnd()==speech.size() && !pause.PreviewEnd());
+  CHECK(!pause.Scan(speech,0) && !pause.ShortPreviewEnd() && !pause.PreviewEnd());
   speech.insert(speech.end(),SpeechPause::tail-4*SpeechPause::frame,0);
   CHECK(!pause.Scan(speech,0) && pause.PreviewEnd()==speech.size());
+  CHECK(!pause.StablePause());
   speech.push_back(900);CHECK(!pause.QuietRemainder(speech));
   speech.resize(speech.size()+2*SpeechPause::rate-1,900);
   CHECK(!pause.Scan(speech,0) && !pause.PreviewEnd() && !pause.ShortPreviewEnd());

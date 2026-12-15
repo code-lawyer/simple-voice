@@ -20,7 +20,7 @@ std::wstring ModelDownloadStatus(const std::wstring& directory) {
   return data.empty()?L"正在下载并校验模型…":Utf8ToWide(data);
 }
 bool DownloadModel(const std::wstring& program,const std::wstring& directory,SpeechModel model,
-                   const std::atomic<bool>& cancelled,std::wstring& message) {
+                   const std::atomic<bool>& cancelled,std::wstring& message,bool inference_only) {
   const char* id=SpeechModelId(model);if(!id){message=L"未知模型。";return false;}
   std::error_code error;std::filesystem::create_directories(std::filesystem::path(directory)/L".downloads",error);
   if(error){message=L"无法写入模型下载目录。";return false;}
@@ -29,7 +29,8 @@ bool DownloadModel(const std::wstring& program,const std::wstring& directory,Spe
   const std::wstring powershell=std::wstring(system)+L"\\WindowsPowerShell\\v1.0\\powershell.exe";
   const std::wstring script=program+L"\\tools\\download_models.ps1";
   std::wstring command=Quote(powershell)+L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "+Quote(script)+
-      L" -Root "+Quote(directory)+L" -OnlyModel "+Utf8ToWide(id)+L" -StatusFile "+Quote(status);
+      L" -Root "+Quote(directory)+(inference_only?L" -InferenceOnly":L" -OnlyModel "+Utf8ToWide(id))+
+      L" -StatusFile "+Quote(status);
   HANDLE job=CreateJobObjectW(nullptr,nullptr);JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
   limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
   if(!job || !SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits))) {

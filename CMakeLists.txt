@@ -36,6 +36,7 @@ add_library(voiceime_core STATIC
   src/lexicon.cpp
   src/review_collector.cpp
   src/recognition_text.cpp
+  src/smart_correction.cpp
   src/segmenter.cpp
   src/sha256.cpp
   src/worker_recognizer.cpp
@@ -65,6 +66,7 @@ target_sources(voiceime_tests PRIVATE tests/pipe_io_test.cpp tests/ipc_security_
 target_sources(voiceime_tests PRIVATE tests/model_settings_test.cpp)
 target_sources(voiceime_tests PRIVATE tests/data_backup_test.cpp tests/word_review_test.cpp)
 target_sources(voiceime_tests PRIVATE tests/model_download_test.cpp)
+target_sources(voiceime_tests PRIVATE tests/smart_correction_test.cpp)
 enable_testing()
 add_test(NAME voiceime.unit COMMAND voiceime_tests)
 set_tests_properties(voiceime.unit PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 120)
@@ -89,7 +91,8 @@ add_dependencies(voiceime_engine voiceime_model_worker)
 add_custom_command(TARGET voiceime_engine POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:voiceime_engine>/tools"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${CMAKE_SOURCE_DIR}/tools/download_models.ps1" "${CMAKE_SOURCE_DIR}/tools/dependencies.json"
+    "${CMAKE_SOURCE_DIR}/tools/download_models.ps1" "${CMAKE_SOURCE_DIR}/tools/prepare_inference.ps1"
+    "${CMAKE_SOURCE_DIR}/tools/dependencies.json"
     "$<TARGET_FILE_DIR:voiceime_engine>/tools")
 
 function(voiceime_copy_runtime target)
@@ -105,6 +108,7 @@ function(voiceime_copy_runtime target)
 endfunction()
 voiceime_copy_runtime(voiceime_tests)
 voiceime_copy_runtime(voiceime_engine)
+include(cmake/inference.cmake)
 
 # The text service is loaded into other processes. Those hosts do not search
 # next to this DLL for libstdc++, so the runtime is linked in.

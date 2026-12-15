@@ -38,7 +38,8 @@ int main(int argc,char** argv) {
       } else if(header.operation==model_worker::Reset) {
         if(!bytes.empty())throw std::runtime_error("无效的重置数据。");
         samples=0;
-      } else if(header.operation==model_worker::Finalize && !bytes.empty())throw std::runtime_error("无效的定稿数据。");
+      } else if(header.operation==model_worker::Finalize && !bytes.empty() && bytes!="incomplete")
+        throw std::runtime_error("无效的定稿数据。");
 #ifdef VOICEIME_WORKER_TESTING
       if(!fixture.empty()) {
         if(initializing) {
@@ -59,7 +60,15 @@ int main(int argc,char** argv) {
         if(fixture=="staged" && header.operation==model_worker::Audio && ++audio_requests>1)result.clear();
         if (fixture=="large-final" && header.operation==model_worker::Finalize)
           result.assign(128 * 1024, 'x');
-        if(!reply(header.operation,{result,result,""}))return 0;
+        if(header.operation==model_worker::Finalize) {
+          const bool corrected=fixture=="corrected";
+          if(corrected && !bytes.empty()) {
+            if(!reply(header.operation,{"嗯，我们先看方案。","嗯，我们先看方案。",kIncompleteCaptureWarning,"incomplete"}))return 0;
+            continue;
+          }
+          if(!reply(header.operation,{corrected?"我们先看方案。":result,
+              corrected?"嗯，我们先看方案。":result,"",corrected?"gpu accepted":""}))return 0;
+        } else if(!reply(header.operation,{result,result,""}))return 0;
         continue;
       }
 #endif
@@ -90,8 +99,8 @@ int main(int argc,char** argv) {
       } else if(header.operation==model_worker::Reset) {
         recognizer->Reset();
       } else if(header.operation==model_worker::Finalize) {
-        const auto text=recognizer->Finalize();
-        if(!reply(header.operation,{text,recognizer->Original(),recognizer->TakeWarning()}))return 0;
+        const auto text=recognizer->Finalize(bytes.empty());
+        if(!reply(header.operation,{text,recognizer->Original(),recognizer->TakeWarning(),recognizer->Diagnostics()}))return 0;
         continue;
       } else throw std::runtime_error("无效的模型操作。");
       if(!reply(header.operation,{recognizer?recognizer->Partial():"","",""}))return 0;

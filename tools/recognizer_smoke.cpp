@@ -15,6 +15,7 @@
 #include <sstream>
 #include <thread>
 #include "recognition_text.hpp"
+#include "smart_correction.hpp"
 
 static unsigned U16(const std::vector<unsigned char>& b, std::size_t p) {
   return b[p] | unsigned(b[p + 1]) << 8;
@@ -81,7 +82,8 @@ static int Corpus(const char* path,bool chinese) {
     }
     const auto start=Clock::now(); const auto final=recognizer->Finalize(); const auto raw=recognizer->Original();
     const auto complete = Clock::now();
-    bool ok=!HasUnknownSpeech(final) && PreserveRecognizedContent(raw,final)==final;
+    bool ok=!HasUnknownSpeech(final) && (PreserveRecognizedContent(raw,final)==final || SafeCorrection(raw,final));
+    std::printf("inference %s %s\n",id.c_str(),recognizer->Diagnostics().c_str());
     if(expected=="<empty>") ok=ok&&final.empty();
     else if(expected!="<observe>") {
       ok=ok&&!final.empty(); const auto folded=Fold(final); std::istringstream words(expected); std::string word;

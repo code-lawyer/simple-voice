@@ -7,18 +7,19 @@
 #include <thread>
 
 std::vector<ReviewWord> ExtractReviewWords(const Segmenter& segmenter,WordSource source,
-    const std::string& written,const std::string& recognized={},const std::string& draft={},bool short_retry=false);
+    const std::string& written,const std::string& recognized={},const std::string& draft={},bool short_retry=false,
+    const std::string& preview={});
 
 class ReviewCollector {
  public:
   ReviewCollector(Lexicon& lexicon,std::string dictionary);
   ~ReviewCollector();
   void Submit(WordSource source,const std::string& written,const std::string& recognized={},
-              const std::string& draft={},bool short_retry=false);
+              const std::string& draft={},bool short_retry=false,const std::string& preview={});
   bool Failed() const { return failed_.load(); }
  private:
   struct Input {
-    struct Text { std::string written,recognized,draft; };
+    struct Text { std::string written,recognized,draft,preview; };
     WordSource source;
     Text text;
     std::chrono::system_clock::time_point receipt;

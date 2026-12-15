@@ -19,6 +19,7 @@ void InterruptedRestoreRecoversBeforeLoadingPreferences();
 void ModelSettingsSaveFailureKeepsWorkingChoice();
 void ModelChangesHaveExplicitRuntimeBoundaries();
 void RecognitionFormattingPreservesInformation();
+void SmartCorrectionProtectsMeaning();
 void RetiredAndUnauthenticatedFramesAreRejected();
 void PipePeersAndLogonAclAreVerified();
 void HotkeyCacheKeepsTypingIndependentOfFileReads();
@@ -162,6 +163,7 @@ int main(int argc, char** argv) {
       {"pipe.StopCancelsBlockedWrite", PipeStopCancelsBlockedWrite},
       {"pipe.StopFinishesPendingRead", PipeStopFinishesPendingRead},
       {"text.InformationIsPreserved", RecognitionFormattingPreservesInformation},
+      {"text.SmartCorrectionProtectsMeaning", SmartCorrectionProtectsMeaning},
       {"audio.ReadinessAndChunkingProtectBoundaries", AudioReadinessAndChunkingProtectBoundaries},
       {"rime.ModernInputAndPersonalTermsSurviveLiveSessions", ModernInputAndPersonalTermsSurviveLiveSessions},
       {"lexicon.ExplicitTerms", PersonalTermsAreExplicitSearchableAndReversible},

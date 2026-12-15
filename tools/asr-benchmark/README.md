@@ -129,3 +129,21 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/asr-benchmark/run.
 ## 本次工具交付的验证
 
 完成了缓存复用与全部必需哈希验证、实际编译、一次 16 段 Zipformer 运行（输出逐段等于原研究）、对已有 9 配置 × 16 段 × 3 轮原始记录及四种长音频配置的重新评分，以及压力音频的逐字节覆盖检查。缺段的实际失败运行被新评分器拒绝；TTS 在正常 Windows 进程生成的三个 WAV 哈希与原研究一致。没有为整理工具重新运行全部模型横评，也没有把这些检查算作产品或真人验收。
+
+## 原生预览与纠错复测
+
+使用 PowerShell 7 和 Python 3。准备两个彼此独立的 Release 构建目录。基线取 `48371a7`，保留它自己的测试宿主、模型进程、CPU 权重和配置。两边使用同一份新版 `voiceime_engine_integration.exe` 作为回放驱动。候选目录需要已准备好的模型、运行库与推理程序。测试会输出明文，只使用公开或合成数据，不要输入个人口述。
+
+```powershell
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+Get-Content tools/asr-benchmark/polish-cases.tsv -Encoding utf8 |
+  & "$candidate/voiceime_inference_check.exe" polish "$candidate/models" > "$work/polish.tsv"
+if ($LASTEXITCODE) { throw 'Correction check failed' }
+$audio = 1..5 | ForEach-Object { "$work/u$_.pcm" }
+python tools/asr-benchmark/compare_previews.py $baseline $candidate "$work/pairs" @audio --warmup 8 --rounds 20
+if ($LASTEXITCODE) { throw 'Preview check failed' }
+```
+
+五句依次为「明天一起开会」「今天下雨了」「请检查这个文件」「下午三点开会」「今天我们先看方案」。使用 Microsoft Huihui Desktop 默认语速合成 16 kHz、单声道、带符号 16 位小端 PCM，保留开头，末尾截至绝对振幅最后一次超过 160 后约 75 毫秒。每次输出到新目录。负编号是预热，正式配对按 AB、BA 轮换。统计 `visible_ms` 的中位数和升序第 95 项（100 次正式测量），另核对每行确认稿与诊断。不要过滤超时、保护或回退。
+
+纠错工具依次输出编号、毫秒、处理结果、模型候选、受保护的预览和 Session 确认稿。对照输入表的识别稿和人工目标，按 Unicode 字符计算编辑距离，含标点。该项只测纠错与确认状态机。双引擎回放另核对原生预览和测试客户端收到的文字。两者都不能替代真人、真实输入框和发布签名验收。

@@ -243,7 +243,7 @@ void PreferencesWindow::BuildForm(const ModelSettings& models) {
   next(8); label(110,L"校准时按 Enter 不会提前写入。按 Esc 取消本次语音，也可以在预览中编辑、恢复识别原文或复制。",0,0,Face::Detail);
   divider(1);
   next(16); label(122,L"本地识别",0,0,Face::Section);
-  next(8); label(ChineseOnly,L"录音由你启动，音频只在本机内存中处理。实时草稿由程序管理，可在「本地模型」中选择定稿模型。",0,0,Face::Detail);
+  next(8); label(ChineseOnly,L"录音由你启动，音频只在本机内存中处理。停录后自动使用本地智能纠错，核对预览后再确认写入。",0,0,Face::Detail);
   next(12); button(Retry,L"重新准备语音模型",0,158);
 
   page=3;
@@ -279,7 +279,7 @@ void PreferencesWindow::BuildForm(const ModelSettings& models) {
   next(6); auto hints=edit(ModelHints,0,0,28); displayed_model_hints_=NormalizeSpeechHints(models.hotwords);
   SetWindowTextW(hints,Utf8ToWide(displayed_model_hints_).c_str());
   SendMessageW(hints,EM_SETLIMITTEXT,2048,0);
-  next(6); label(129,L"仅 Qwen3-ASR 使用。多个专名用逗号分隔，可留空。",0,0,Face::Detail);
+  next(6); label(129,L"用于 Qwen3 识别和本地纠错。用逗号分隔，可留空。",0,0,Face::Detail);
   next(14); button(ModelLocal,L"使用已有文件…",0,142); button(ModelDefault,L"恢复推荐模型",152,126);
 
   page=5;

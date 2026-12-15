@@ -447,7 +447,7 @@ PreviewEditor::~PreviewEditor() { Close(); }
 void PreviewEditor::Close() { if(hwnd_) DestroyWindow(hwnd_); hwnd_=nullptr; if(font_) DeleteObject(font_); font_=nullptr; }
 void PreviewEditor::Open(const std::string& current,const std::string& original,std::function<void(std::string)> save,bool insert_uncertain) {
   if(hwnd_) { SetForegroundWindow(hwnd_); return; }
-  UiDpiScope scope; original_=original; on_save_=std::move(save);
+  UiDpiScope scope; original_=original; restored_=false; on_save_=std::move(save);
   WNDCLASSW klass{}; klass.lpfnWndProc=Proc; klass.hInstance=GetModuleHandleW(nullptr); klass.lpszClassName=L"SimpleVoicePreviewEditor";
   klass.hbrBackground=GetSysColorBrush(COLOR_WINDOW); klass.hCursor=LoadCursor(nullptr,IDC_ARROW); RegisterClassW(&klass);
   hwnd_=CreateWindowExW(WS_EX_CONTROLPARENT,klass.lpszClassName,L"编辑语音预览",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,
@@ -493,7 +493,7 @@ LRESULT CALLBACK PreviewEditor::Proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp)
     }
     if(message==WM_COMMAND) {
       switch(LOWORD(wp)) {
-        case 12: SetWindowTextW(self->edit_,Utf8ToWide(self->original_).c_str()); SetWindowTextW(self->status_,L"已恢复识别原文。核对后保存，再回到输入位置确认写入。"); break;
+        case 12: self->restored_=true;SetWindowTextW(self->edit_,Utf8ToWide(self->original_).c_str()); SetWindowTextW(self->status_,L"已恢复识别原文。核对后保存，再回到输入位置确认写入。"); break;
         case 13: SetWindowTextW(self->status_,CopyUserText(hwnd,WindowText(self->edit_))?L"已复制预览文字。":L"复制失败，请稍后重试。"); break;
         case IDOK: {
           auto text=WideToUtf8(WindowText(self->edit_));

@@ -234,8 +234,9 @@ class FakeRecognizer : public Recognizer {
     std::lock_guard<std::mutex> lock(mu_);
     return std::to_string(samples_) + "假字";
   }
-  std::string Finalize() override {
+  std::string Finalize(bool complete_capture) override {
 #ifdef VOICEIME_TESTING
+    if(!complete_capture)return Partial()+"。";
     if (TestEnvironment(L"VOICEIME_TEST_CAPTURE")==L"slow-final") Sleep(250);
     const auto transcript=TestEnvironment(L"VOICEIME_TEST_TRANSCRIPT");
     if(!transcript.empty())return WideToUtf8(transcript);
@@ -243,6 +244,10 @@ class FakeRecognizer : public Recognizer {
     return Partial() + "。";
   }
 #ifdef VOICEIME_TESTING
+  std::string Original() const override {
+    if(TestEnvironment(L"VOICEIME_TEST_CAPTURE")==L"smart-preview")return "嗯，我们先看方案。";
+    return Partial();
+  }
   std::string TakeWarning() override {
     const auto fixture=TestEnvironment(L"VOICEIME_TEST_CAPTURE");
     if(fixture==L"short-retry-warning") return kShortRetryWarning;
@@ -313,7 +318,8 @@ class Engine {
   std::string ModelRoot(const ModelSettings& settings) const;
   ModelSettings ModelChoice(ModelSettings settings) const;
   ModelActionResult UseModel(const ModelSettings& settings,bool allow_download=true);
-  std::wstring DownloadChoice(const ModelSettings& settings);
+  std::wstring DownloadChoice(const ModelSettings& settings,bool inference_only=false);
+  bool ResumeInferenceDownload(bool explicit_retry);
   std::wstring ModelStatus(SpeechModel model) const;
   bool ExportTerms();
   void RecordTermUse(const std::string& text);
@@ -363,7 +369,7 @@ class Engine {
   std::unique_ptr<Recognizer> recognizer_;
   std::unique_ptr<Lexicon> lexicon_;
   std::unique_ptr<ReviewCollector> review_collector_;
-  std::string review_draft_,review_recognized_;
+  std::string review_draft_,review_recognized_,review_preview_,inference_status_;
   std::uint64_t review_preview_epoch_=0;
   bool review_short_retry_=false;
   ULONGLONG review_cleanup_at_=0;
@@ -383,6 +389,7 @@ class Engine {
   bool preparing_=false, fake_=false;
   bool preload_on_activate_=true, preloading_=false;
   bool activating_model_=false,downloading_=false,download_ok_=false;
+  bool inference_download_=false,inference_attempted_=false;
   ModelSettings models_,active_models_,loading_models_,downloading_models_;
   std::optional<ModelSettings> deferred_models_;
   SpeechModel notice_model_=SpeechModel::Qwen3;
@@ -422,7 +429,7 @@ class Engine {
   std::string published_preview_;
   std::string lexicon_warning_;
   bool terms_need_export_ = false;
-  std::atomic<bool> stop_capture_{false};
+  std::atomic<bool> stop_capture_{false},incomplete_capture_{false};
   std::atomic<bool> finish_capture_{false};
   std::atomic<bool> stop_pipe_{false};
   HANDLE wake_ = nullptr;
@@ -708,10 +715,10 @@ void Engine::StoreLexicon() {
   try {
     if(review_collector_) {
       if(review_preview_epoch_==lexicon_->ReviewEpoch())
-        review_collector_->Submit(WordSource::Voice,stored,review_recognized_,review_draft_,review_short_retry_);
+        review_collector_->Submit(WordSource::Voice,stored,review_recognized_,review_draft_,review_short_retry_,review_preview_);
       else review_collector_->Submit(WordSource::Voice,stored);
     }
-    review_recognized_.clear(); review_draft_.clear();
+    review_recognized_.clear(); review_draft_.clear();review_preview_.clear();
     RecordTermUse(stored);
   } catch (const std::exception& e) { LexiconWarning(e.what()); }
 }
@@ -786,19 +793,26 @@ void Engine::StartFinalizer() {
     if(wake)CloseHandle(wake);
     if(decoder.joinable())decoder.join();
     capture_ready_=false;input_level_=0;
-    try { if(recognizer_ && (!buffer || !buffer->discarded())) final_result_=recognizer_->Finalize(); }
+    try { if(recognizer_ && (!buffer || !buffer->discarded())) final_result_=recognizer_->Finalize(!incomplete_capture_); }
     catch(...) { final_error_="语音校准失败。可编辑已有草稿，或取消后重新录音。"; }
     PostMessageW(box_.hwnd(),kFinalMessage,static_cast<WPARAM>(generation),0);
   });
 }
 
 void Engine::PublishFinal(const std::string& final_text) {
-  review_preview_epoch_=lexicon_ && !practice_?lexicon_->ReviewEpoch():0;
-  if(review_preview_epoch_) {
-    review_draft_=session_.box_text(); review_recognized_=final_text;
-  }
   original_text_=recognizer_?recognizer_->Original():final_text;
   if(original_text_.empty()) original_text_=final_text;
+  inference_status_=recognizer_?recognizer_->Diagnostics():std::string{};
+#ifdef VOICEIME_TESTING
+  if(TestEnvironment(L"VOICEIME_TEST_CAPTURE")==L"model-cold-pcm") {
+    std::ofstream(std::filesystem::path(data_path_)/L"inference.log",std::ios::app)
+      <<(inference_status_.empty()?"result=unavailable":inference_status_)<<"\n";
+  }
+#endif
+  review_preview_epoch_=lexicon_ && !practice_?lexicon_->ReviewEpoch():0;
+  if(review_preview_epoch_) {
+    review_draft_=session_.box_text(); review_recognized_=original_text_;review_preview_=final_text;
+  }
   session_.OnFinal(final_text);
   const auto warning=recognizer_?recognizer_->TakeWarning():std::string{};
   review_short_retry_=warning==kShortRetryWarning;
@@ -810,7 +824,7 @@ void Engine::PublishFinal(const std::string& final_text) {
 }
 
 void Engine::StartRecording(ClientId origin) {
-  review_draft_.clear(); review_recognized_.clear();
+  review_draft_.clear(); review_recognized_.clear();review_preview_.clear();
   review_preview_epoch_=0; review_short_retry_=false;
   preview_warning_.clear(); original_text_.clear();
   StopCapture();
@@ -827,6 +841,7 @@ void Engine::StartRecording(ClientId origin) {
   buffering_client_=need_model?origin:0;
   buffered_audio_=std::make_shared<CaptureBuffer>();
   stopped_notice_.clear();
+  incomplete_capture_=false;
   model_last_used_=listening_started_=GetTickCount64();
   caret_known_=false;caret_process_=0;insert_uncertain_=false;
   session_.Hotkey();
@@ -851,6 +866,7 @@ void Engine::StartRecording(ClientId origin) {
     requested_capture_model_.reset();
     BeginPrepare(requested?&*requested:nullptr,requested.has_value(),true);
   }
+  ResumeInferenceDownload(false);
 }
 
 void Engine::StartBufferedDecode() {
@@ -881,7 +897,7 @@ void Engine::DiscardCapture() {
 }
 
 void Engine::CancelRecording() {
-  review_draft_.clear(); review_recognized_.clear(); review_preview_epoch_=0;
+  review_draft_.clear(); review_recognized_.clear();review_preview_.clear(); review_preview_epoch_=0;
   ++capture_generation_; ++finalize_generation_; ++utterance_generation_;
   if(waiting_for_model_ && !preloading_ && !activating_model_) prepare_cancel_=true;
   DiscardCapture();
@@ -971,6 +987,7 @@ std::wstring Engine::Diagnostics() const {
     L"\r\n麦克风："+(capture_ready_?L"已收到采样":L"未录音 / 等待采样")+
     L"  输入电平："+std::to_wstring(input_level_.load())+L"%\r\n拼音学习："+(preferences_.learning?L"开启":L"暂停")+
     L"\r\n上次模型可用耗时："+std::to_wstring(last_load_ms_)+L" ms；停录后校准："+std::to_wstring(last_final_ms_)+L" ms"+
+    (inference_status_.empty()?L"":L"\r\n上次本地推理："+Utf8ToWide(inference_status_))+
     L"\r\n"+model_notice_+(review_collector_ && review_collector_->Failed()?L"\r\n本机待审词语收集失败，请检查词库文件。":L"")+
     L"\r\n音频只在内存中处理；诊断不包含输入正文或提示词。";
 }
@@ -997,7 +1014,7 @@ void Engine::OpenPreferences(int page) {
   };
   actions.hotkey=[this]{BeginRecordHotkey();};
   actions.hotkey_label=[this]{return HotkeyLabel(settings_.hotkey);};
-  actions.retry_models=[this]{BeginPrepare();};
+  actions.retry_models=[this]{if(!ResumeInferenceDownload(true))BeginPrepare();};
   actions.models=[this]{return models_;};
   actions.preload_on_activate=preload_on_activate_;
   actions.save_preload_on_activate=[this](bool enabled) {
@@ -1057,7 +1074,7 @@ void Engine::OpenPreferences(int page) {
       if(!FlushReviewHints()) return L"拼音词语已保存，语音专名等待本机重试。";
     } catch(const std::exception&) {return L"拼音词语已保存，语音专名等待本机重试。";}
     if(!exported) return L"词语已保存，拼音候选表尚未刷新。";
-    return names.empty()?L"已加入个人拼音词库。":L"已加入个人拼音词库，勾选的语音专名在下次使用 Qwen3 时生效。";
+    return names.empty()?L"已加入个人拼音词库。":L"已加入个人拼音词库，勾选的专名用于下次 Qwen3 识别和本地纠错。";
   };
   // Reuse Jieba while editing terms. The settings window owns this callback.
   actions.input_code=[segmenter=std::shared_ptr<Segmenter>{},unavailable=false](const std::string& text) mutable {
@@ -1123,6 +1140,7 @@ void Engine::EditPreview() {
   preview_editor_.Open(session_.box_text(),original_text_,[this,generation](std::string text){
     if(session_.phase()!=Phase::Pending || queued_start_ || generation!=utterance_generation_) return;
     // Editing cannot prove whether a previous insertion reached its document.
+    if(preview_editor_.Restored())review_preview_=original_text_;
     session_.RestorePending(text); preview_warning_.clear();
     mic_error_=HasUnknownSpeech(text)?"请补全无法识别的内容，再确认写入。":"";
     UpdateBox(); PublishPhase();
@@ -1214,7 +1232,8 @@ ModelActionResult Engine::UseModel(const ModelSettings& choice,bool allow_downlo
 }
 std::wstring Engine::ModelStatus(SpeechModel model) const {
   if(deferred_models_ && deferred_models_->model==model)return L"已选择 · 下一次录音前验证并切换。";
-  if(downloading_ && downloading_models_.model==model)return L"下载中\r\n"+ModelDownloadStatus(data_path_);
+  if(downloading_ && downloading_models_.model==model)
+    return L"下载中\r\n"+ModelDownloadStatus(inference_download_?ExecutableDirectory():data_path_);
   if(preparing_ && loading_models_.model==model)return preloading_?L"正在后台预加载语音模型。":L"正在验证模型，请稍候。原有方案保留。";
   const std::wstring notice=model==notice_model_ && !model_notice_.empty()?L"\r\n"+model_notice_:L"";
   if(model==models_.model) {
@@ -1228,17 +1247,27 @@ std::wstring Engine::ModelStatus(SpeechModel model) const {
   return (ResolveModelFiles(ModelRoot(candidate),candidate,files,error)?std::wstring(L"可用 · 点击“启用所选模型”完成验证并切换。"):
       std::wstring(L"未安装或文件不完整。点击“启用所选模型”会自动下载，也可选择已有文件。"))+notice;
 }
-std::wstring Engine::DownloadChoice(const ModelSettings& settings) {
+bool Engine::ResumeInferenceDownload(bool explicit_retry) {
+  if(fake_ || downloading_ || (!explicit_retry && inference_attempted_))return false;
+  const auto marker=ExecutableDirectory()+L"\\.downloads\\inference-retry.pending";
+  if(GetFileAttributesW(marker.c_str())==INVALID_FILE_ATTRIBUTES)return false;
+  inference_attempted_=true;
+  DownloadChoice(models_,true);
+  return true;
+}
+std::wstring Engine::DownloadChoice(const ModelSettings& settings,bool inference_only) {
   if(downloading_)return L"已有下载正在进行，请等待或取消任务。";
   if(download_thread_.joinable())download_thread_.join();
-  downloading_=true;downloading_models_=settings;download_cancel_=false;deferred_models_.reset();
+  downloading_=true;downloading_models_=settings;download_cancel_=false;
+  inference_download_=inference_only;
+  if(!inference_only)deferred_models_.reset();
   download_result_.clear();download_ok_=false;
-  auto program=ExecutableDirectory();const auto data=data_path_;const auto model=settings.model;
+  auto program=ExecutableDirectory();const auto data=inference_only?program:data_path_;const auto model=settings.model;
 #ifdef VOICEIME_TESTING
   const auto fixture=TestEnvironment(L"VOICEIME_TEST_DOWNLOAD_PROGRAM");if(!fixture.empty())program=fixture;
 #endif
-  download_thread_=std::thread([this,program,data,model]{
-    try {download_ok_=DownloadModel(program,data,model,download_cancel_,download_result_);}
+  download_thread_=std::thread([this,program,data,model,inference_only]{
+    try {download_ok_=DownloadModel(program,data,model,download_cancel_,download_result_,inference_only);}
     catch(...) {download_result_=L"下载未能完成，请重试。";}
     PostMessageW(box_.hwnd(),kDownloadedMessage,0,0);
   });
@@ -1574,6 +1603,11 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
   if(message==kDownloadedMessage) {
     if(download_thread_.joinable())download_thread_.join();downloading_=false;
     model_notice_=download_result_;notice_model_=downloading_models_.model;
+    if(inference_download_) {
+      inference_download_=false;
+      if(download_ok_ && !download_cancel_)model_notice_=L"本地资源已就绪，下次录音时自动使用。";
+      return 0;
+    }
     if(download_ok_ && !download_cancel_) {
       if(preparing_) {
         deferred_models_=downloading_models_;
@@ -1688,6 +1722,7 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
     if(id==kEditCommand) { EditPreview(); return 0; }
     if(id==kCopyCommand) { CopyUserText(hwnd,Utf8ToWide(session_.box_text())); return 0; }
     if(id==kRestoreCommand && session_.phase()==Phase::Pending && !original_text_.empty()) {
+      review_preview_=original_text_;
       session_.RestorePending(original_text_); mic_error_=HasUnknownSpeech(original_text_)?"请编辑无法识别的内容，再确认写入。":"";
       if (mic_error_.empty() && preview_warning_ == kDraftOnlyWarning) mic_error_=preview_warning_;
       UpdateBox(); PublishPhase(); return 0;
@@ -1914,6 +1949,7 @@ bool Engine::AcceptCaptureAudio(const std::int16_t* samples,std::size_t count,in
   recorded_samples_=budget.samples();
   if(!tail && !capture_ready_.exchange(true)) PostMessageW(box_.hwnd(),kCaptureReadyMessage,generation,0);
   if(budget.full() || written.full) {
+    if(written.full && !budget.full())incomplete_capture_=true;
     stop_capture_=true;
     PostMessageW(box_.hwnd(),kCaptureLimitMessage,generation,written.full && !budget.full());
     return false;
@@ -1978,6 +2014,7 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
     if(fixture==L"long-speech" || fixture==L"recording-limit") std::fill(fixture_samples.begin(),fixture_samples.end(),1200);
     if(!AcceptCaptureAudio(fixture_samples.data(),fixture_samples.size(),generation,health,budget,buffer))return;
     if(fixture==L"model-buffer-disconnect") {
+      incomplete_capture_=true;
       PostMessageW(box_.hwnd(),kDeviceErrorMessage,generation,reinterpret_cast<LPARAM>("测试：采样设备已中断"));
       return;
     }
@@ -1993,6 +2030,7 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
   WAVEFORMATEX* format = nullptr;
   bool started = false;
   auto fail = [&](const char* reason) {
+    incomplete_capture_=true;
     stop_capture_ = true;
     PostMessageW(box_.hwnd(), kDeviceErrorMessage, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(reason));
   };
@@ -2035,6 +2073,7 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
       const HRESULT result=capture->GetBuffer(&data,&frames,&flags,nullptr,nullptr);
       if(result==AUDCLNT_S_BUFFER_EMPTY) break;
       if(FAILED(result)) {fail("麦克风采集已中断");break;}
+      if((flags&AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && budget.samples())incomplete_capture_=true;
       std::vector<std::int16_t> mono;
       if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data == nullptr) {
         mono.assign(frames, 0);

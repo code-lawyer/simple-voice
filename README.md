@@ -12,7 +12,9 @@ Windows 本地拼音与中英语音输入法。干净的界面，明确的确认
 
 </div>
 
-**v0.2.0-rc.14** 是 Windows Intel/AMD x64 预发布版。默认 Qwen3 提前处理短句尾音。在「设置 → 我的词语 → 最近七天」可核对轻音成功写入的词、批量加入拼音词库，并逐词选择是否用于语音识别。[下载 rc.14](https://github.com/code-lawyer/simple-voice/releases/tag/v0.2.0-rc.14) · [本轮修复](docs/releases/v0.2.0-rc.14.md) · [本机验收](docs/releases/v0.2.0-rc.14-validation.md)
+**[下载 v0.2.0-rc.17 预发布版](https://github.com/code-lawyer/simple-voice/releases/tag/v0.2.0-rc.17)** · Windows x64，未签名
+
+在支持的电脑上，内置 Qwen3 可用 GPU 识别不足 3.5 秒的独立短句。长句由 CPU 定稿。默认开启的本地 4B 智能纠错对长短句都可使用 GPU。核对预览后按 Enter 写入，也可以右键恢复本句原文。[版本说明](docs/releases/v0.2.0-rc.17.md) · [检查记录](docs/releases/v0.2.0-rc.17-validation.md)
 
 切换到轻音输入法后，Windows 任务栏会显示「声核」标识，旁边的「中」或「A」表示当前输入模式。点击模式图标可以切换中英文。[任务栏实拍](docs/design/brand/windows-taskbar.png)
 
@@ -35,12 +37,10 @@ Windows 本地拼音与中英语音输入法。干净的界面，明确的确认
 
 1. 从 [Releases](https://github.com/code-lawyer/simple-voice/releases) 下载对应 Windows ZIP，完整解压到准备长期保留的新目录。
 2. 安装 [Microsoft Visual C++ x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe)（已安装可跳过）。
-3. 双击 `install.cmd`。首次从 sherpa-onnx 官方地址下载运行时和模型并校验 SHA-256，然后请求 Windows 管理员注册。
+3. 双击 `install.cmd`。安装助手从固定的 GitHub 和魔搭地址下载本地依赖，核对 SHA-256 并试加载，然后请求 Windows 管理员注册。
 4. 首次安装后注销再登录。替换已安装版本时重启 Windows，再按 `Win + Space` 选择 **轻音输入法**。
 
-首次需要下载较大的模型。建议 16 GB 内存、至少 8 GB 可用磁盘（含下载缓存和解压暂存）；
-CPU 即可运行。中英模型在本机集成样本测试中峰值工作集约 2.33 GiB，中文优先约 0.92 GiB，
-其他机器和音频可能不同。当前实测环境为 Windows 11 x64；Windows 10 1903+ 为代码目标，尚未做本轮现场验证。
+建议准备 16 GB 内存和 16 GB 可用磁盘，升级时另留旧版本回滚空间。除原有语音资源外，显卡定稿约需下载 633 MiB，智能纠错约需 2.56 GiB。首次准备期间会在本机用系统合成语音检查显卡。资源不足时仍能用 CPU 识别。安装完成后日常输入无需联网。当前实测环境为 Windows 11 x64，Windows 10 1903+ 尚未做本轮现场验证。
 
 `check.cmd` 验证依赖并分别加载两套语音配置，不开麦、不注册、不访问个人词库。
 下载失败可重试，已校验文件会复用。安装后请保留程序目录；UAC 使用同一 Windows 账号。

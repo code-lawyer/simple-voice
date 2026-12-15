@@ -3,6 +3,7 @@
   [switch]$ForPackage,
   [switch]$Offline,
   [switch]$RuntimeOnly,
+  [switch]$InferenceOnly,
   [switch]$Use7Zip,
   [ValidateSet('qwen3','sensevoice','whisper','chinese-legacy')][string]$OnlyModel,
   [string]$StatusFile
@@ -31,6 +32,7 @@ function Write-DownloadStep([string]$Text) { Write-Host ("[{0:HH:mm:ss} UTC] {1}
 $Root = [IO.Path]::GetFullPath($Root)
 $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'dependencies.json') -Raw | ConvertFrom-Json
 if ($OnlyModel -and ($RuntimeOnly -or $ForPackage)) { throw 'A model-only download cannot replace runtime files.' }
+if ($InferenceOnly -and ($OnlyModel -or $RuntimeOnly -or $ForPackage)) { throw 'Invalid inference preparation request.' }
 if ($StatusFile) {
   $StatusFile = [IO.Path]::GetFullPath($StatusFile)
   if (-not $StatusFile.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -40,7 +42,11 @@ if ($StatusFile) {
 function Set-DownloadStatus([string]$Text) {
   if ($StatusFile) { try { [IO.File]::WriteAllText($StatusFile, $Text, [Text.UTF8Encoding]::new($false)) } catch {} }
 }
-trap { Set-DownloadStatus ("下载失败，可重试。" + [Environment]::NewLine + $_.Exception.Message); Write-Error $_ -ErrorAction Continue; exit 1 }
+# Preserve the terminating error for both setup.ps1 and standalone -File callers.
+trap {
+  Set-DownloadStatus ("下载失败，可重试。" + [Environment]::NewLine + $_.Exception.Message)
+  break
+}
 $selected = $null
 $lock = $null
 if ($OnlyModel) {
@@ -68,6 +74,7 @@ function Test-Files([string]$Directory, $Files) {
 }
 
 foreach ($pack in $manifest.artifacts) {
+  if ($InferenceOnly) { break }
   # A usable preset includes its shared draft model (and legacy punctuation).
   # Model-only downloads still never replace the running runtime binaries.
   if ($OnlyModel -and $pack.Id -ne $selected -and $pack.Id -ne 'streaming-bilingual' -and
@@ -166,6 +173,17 @@ if ($ForPackage) {
         (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $expected) {
       Copy-Item -LiteralPath (Join-Path (Get-ChildPath $runtime.Destination) ('lib/' + $name)) -Destination $target -Force
     }
+  }
+}
+if ($ForPackage -or $InferenceOnly) {
+  . (Join-Path $PSScriptRoot 'prepare_inference.ps1')
+  $issues = @(Initialize-InferencePacks)
+  if ($issues.Count) {
+    $message = "本地加速或纠错资源未就绪，保留可用语音模型。请运行 check.cmd 重试。" + [Environment]::NewLine + ($issues -join [Environment]::NewLine)
+    Set-DownloadStatus $message
+    Write-Warning $message
+    if ($InferenceOnly) { throw $message }
+    return
   }
 }
 if ($RuntimeOnly) { Write-Host 'Verified runtime SDK is ready for building.' }

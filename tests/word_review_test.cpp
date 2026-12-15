@@ -138,6 +138,18 @@ void ReviewExplanationUsesTheThreeActualTexts() {
   CHECK(merged.size()==1 && merged[0].count==3 && merged[0].sources==3 && merged[0].reasons==UserEdited);
   const auto marked=ExtractReviewWords(segmenter,WordSource::Voice,"明天用 Codex 写文档","明天用 Codex 写文档","明天用 Cortex 写文档");
   CHECK(Word(marked,"Codex") && Word(marked,"Codex")->reasons==DraftDiffers);
+  const auto automatic=ExtractReviewWords(segmenter,WordSource::Voice,"明天用 Codex 写文档",
+      "明天用 Cortex 写文档","明天用 Cortex 写文档",false,"明天用 Codex 写文档");
+  CHECK(Word(automatic,"Codex") && !Word(automatic,"Codex")->reasons);
+  const auto restored=ExtractReviewWords(segmenter,WordSource::Voice,"明天用 Cortex 写文档",
+      "明天用 Cortex 写文档","",false,"明天用 Cortex 写文档");
+  CHECK(Word(restored,"Cortex") && !(Word(restored,"Cortex")->reasons&UserEdited));
+  const auto typed_back=ExtractReviewWords(segmenter,WordSource::Voice,"明天用 Cortex 写文档",
+      "明天用 Cortex 写文档","",false,"明天用 Codex 写文档");
+  CHECK(Word(typed_back,"Cortex") && Word(typed_back,"Cortex")->reasons==UserEdited);
+  const auto changed=ExtractReviewWords(segmenter,WordSource::Voice,"明天用 GitHub 写文档",
+      "明天用 Cortex 写文档","",false,"明天用 Codex 写文档");
+  CHECK(Word(changed,"GitHub") && Word(changed,"GitHub")->reasons==UserEdited);
   const auto unrelated=ExtractReviewWords(segmenter,WordSource::Voice,"使用 Codex 整理文件","使用 Codex 整理文件","假字");
   CHECK(std::none_of(unrelated.begin(),unrelated.end(),[](const auto& row){return row.reasons!=0;}));
   const auto retry=ExtractReviewWords(segmenter,WordSource::Voice,"Nine.","Nine.","",true);
