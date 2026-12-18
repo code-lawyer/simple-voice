@@ -429,14 +429,9 @@ std::string ConfirmPreview(Client& client,int timeout_ms=5000,
   client.Send(MsgType::Enter);
   const auto text=client.Wait(MsgType::InsertText).text;
   if(frame) {
-    const auto expected=L"待确认："+Utf8ToWide(text)+L"。";
-    const std::wstring footer=L"再次按 Enter 确认写入 · 右键编辑 / 复制 · Esc 取消";
-    bool exact=caption==expected+footer;
-    for(const auto* notice:{L"本次未纠错，已保留识别原文。",L"录音较短，首次识别为空，请核对重试得到的文字。",
-        L"长段语音缺少停顿，已分段校准。请编辑核对分段处，再确认写入。",
-        L"部分语音没有得到最终文字。请编辑核对，或取消后分段重录。"}) {
-      exact|=caption==expected+notice+L"\n"+footer;
-    }
+    const auto expected=L"待确认："+Utf8ToWide(text)+L"\n";
+    const std::wstring footer=L"Enter 写入 · 右键编辑 / 复制 · Esc 取消";
+    const bool exact=caption==expected+footer;
     Require(exact,"visible preview exactly matches text sent on confirmation");
   }
   client.Phase("4");client.Send(MsgType::InsertResult,"ok");client.Phase("0");
@@ -467,11 +462,10 @@ void ReplayStream(const std::filesystem::path& host,const std::filesystem::path&
       if(draft<0) {
         wchar_t title[4096]{};GetWindowTextW(frame,title,4096);
         const auto colon=std::wstring_view(title).find(L'：');
-        const auto end=std::wstring_view(title).rfind(L'。');
+        const auto end=std::wstring_view(title).rfind(L'\n');
         if(IsWindowVisible(frame) && colon!=std::wstring_view::npos && end!=std::wstring_view::npos && end>colon+1) {
           const auto shown=std::wstring_view(title).substr(colon+1,end-colon-1);
-          if(shown!=L"请开始说话" && shown!=L"收到采样后即可开始说话" &&
-             shown.find(L"可以继续说话")==shown.npos)draft=ms(Clock::now()-start);
+          if(shown!=L"请开始说话" && shown!=L"…")draft=ms(Clock::now()-start);
         }
       }
       Sleep(2);
@@ -499,8 +493,8 @@ void ColdCapture(const std::filesystem::path& host,const std::filesystem::path& 
     Require(count==static_cast<LRESULT>(expected) && !SendMessageW(engine.Window(),WM_APP+103,0,0),
             "the cold buffer cap or a device disconnect stops capture with the exact prefix");
     wchar_t notice[1024]{};GetWindowTextW(engine.Window(),notice,1024);
-    Require(std::wstring(notice).find(disconnect?L"麦克风已中断":L"已保留 12 秒")!=std::wstring::npos,
-            "the stop notice states why capture ended and what is kept");
+    Require(std::wstring(notice).find(disconnect?L"麦克风已断开":L"收音已停止")!=std::wstring::npos,
+            "stopped capture has a brief status");
     client.Send(MsgType::Enter);client.Phase("2");
     client.Send(MsgType::Enter);Require(client.Quiet(80),"Enter while the stopped audio awaits its model never schedules insertion");
     std::ofstream(data/"allow-model").put('1');
@@ -571,10 +565,10 @@ void ColdCaptureReal(const std::filesystem::path& host,const std::filesystem::pa
         wchar_t title[4096]{};
         GetWindowTextW(frame,title,4096);
         const std::wstring caption(title);
-        const auto sep=caption.find(L'：'),end=caption.rfind(L'。');
+        const auto sep=caption.find(L'：'),end=caption.rfind(L'\n');
         if(IsWindowVisible(frame) && sep!=caption.npos && end!=caption.npos && end>sep) {
           const auto draft=caption.substr(sep+1,end-sep-1);
-          if(draft!=L"请开始说话" && draft!=previous) {
+          if(draft!=L"请开始说话" && draft!=L"…" && draft!=previous) {
             const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
             std::printf("visible\t%s\t%lld\t%s\n",warm?"warm":"cold",static_cast<long long>(ms),WideToUtf8(draft).c_str());
             previous=draft;
@@ -1286,7 +1280,7 @@ int main(int argc, char** argv) {
       Host engine(host,output/"model-retry",L"model-fail-once"); Client client(engine.Pipe()); client.Phase("0");
       client.Send(MsgType::StartListen); client.Phase("3"); Require(client.Quiet(650),"failed model preparation cannot insert");
       wchar_t title[1024]{}; GetWindowTextW(engine.Window(),title,1024);
-      Require(std::wstring(title).find(L"未能准备")!=std::wstring::npos,"model loading failure gives retry guidance");
+      Require(std::wstring(title).find(L"未能准备")!=std::wstring::npos,"model loading failure has a short status");
       client.Send(MsgType::Enter); Require(client.Quiet(80),"model error cannot be confirmed as text");
       client.Send(MsgType::StartListen); client.Phase("1");
       client.Send(MsgType::Enter); client.Phase("3"); Require(client.Quiet(100),"retry succeeds without automatic insertion");
@@ -1320,25 +1314,25 @@ int main(int argc, char** argv) {
       Host engine(host,output/"model-reset-failure",L"reset-error");Client client(engine.Pipe());client.Phase("0");
       client.Send(MsgType::StartListen);client.Phase("3");
       wchar_t message[2048]{};GetWindowTextW(engine.Window(),message,2048);
-      Require(std::wstring(message).find(L"模型未能开始")!=std::wstring::npos,"model reset failure gives retry guidance without killing the engine");
+      Require(std::wstring(message).find(L"模型未能开始")!=std::wstring::npos,"model reset failure reports the failed action without killing the engine");
       client.Send(MsgType::Enter);Require(client.Quiet(80),"model reset error is never inserted as user text");
       client.Send(MsgType::Cancel);client.Phase("0");engine.Stop();
     }
-    for (const auto* fixture : {L"short-retry-warning", L"draft-only-warning"}) {
+    for (const auto* fixture : {L"short-retry-warning", L"draft-only-warning", L"incomplete-warning"}) {
       const bool draft_only=std::wstring(fixture)==L"draft-only-warning";
       Host engine(host,output/fixture,fixture,L"核对这段文字。"); Client client(engine.Pipe());client.Phase("0");
       client.Send(MsgType::StartListen);client.Phase("1");client.Send(MsgType::Enter);client.Phase("3");
       wchar_t notice[2048]{}; GetWindowTextW(engine.Window(),notice,2048);
       const std::wstring caption(notice);
-      Require(caption.find(L"核对这段文字。")!=caption.npos &&
-              caption.find(draft_only?L"仅保留草稿":L"首次识别为空")!=caption.npos,
-              "a recognition warning and the actual transcript remain separately readable");
+      Require(caption==(draft_only?L"待编辑：核对这段文字。\n右键编辑 · Esc 取消":
+                                  L"待确认：核对这段文字。\nEnter 写入 · 右键编辑 / 复制 · Esc 取消"),
+              "only the transcript and available actions appear, including interrupted capture");
       client.Send(MsgType::Enter);
       if (draft_only) {
         Require(client.Quiet(100),"an uncalibrated draft cannot be inserted until it has been reviewed in the editor");
         client.Send(MsgType::Cancel);
       } else {
-        Require(client.Wait(MsgType::InsertText).text=="核对这段文字。","a fresh Enter inserts only the warned, calibrated preview");
+        Require(client.Wait(MsgType::InsertText).text=="核对这段文字。","a fresh Enter inserts only the calibrated preview");
         client.Phase("4");client.Send(MsgType::InsertResult,"ok");
       }
       client.Phase("0");engine.Stop();

@@ -12,11 +12,12 @@ struct AudioSegment { std::size_t offset,count; bool forced; };
 class SpeechPause {
  public:
   static constexpr std::size_t rate=16000,frame=rate/50,tail=rate/5;
-  static constexpr std::size_t direct_limit=7*rate/2,short_limit=6*rate;
+  static constexpr std::size_t early_limit=7*rate/2,short_limit=6*rate;
   static constexpr std::size_t split_silence=rate*3/5,segment_limit=15*rate;
-  // A residual after a split is part of the long recording.
-  static constexpr bool CanAccelerate(std::size_t samples,std::size_t earlier_segments) {
-    return !earlier_segments && samples && samples<direct_limit;
+  // GPU and CPU receive the same bounded segment, including the final segment
+  // of a longer recording. The shorter limit only applies to early silence.
+  static constexpr bool CanAccelerate(std::size_t samples) {
+    return samples && samples<=segment_limit;
   }
 
   static bool Quiet(const std::int16_t* data,std::size_t count) {
@@ -55,11 +56,21 @@ class SpeechPause {
   std::size_t PreviewEnd() const {
     return !pending_cut_ && last_sound_ && last_sound_+tail>=rate && cursor_>=last_sound_+tail ? last_sound_+tail : 0;
   }
+  // A device with a noise gate may send literal zeros. Only those samples
+  // can be substituted by padding without hiding a faint consonant. Recheck
+  // through the entire normal tail, including a partially received frame.
+  std::size_t GatedPreviewEnd(const std::vector<std::int16_t>& pcm) const {
+    if(pending_cut_ || last_sound_<rate || cursor_<last_sound_+frame ||
+       last_sound_+tail>segment_limit)return 0;
+    const auto end=std::min(pcm.size(),last_sound_+tail);
+    return std::all_of(pcm.begin()+last_sound_,pcm.begin()+end,[](auto x){return x==0;})
+           ? last_sound_+frame : 0;
+  }
   // Keep the regular 200 ms of captured tail for long phrases. Replacing
   // a faint ending with zeros too early can drop a final digit.
   std::size_t ShortPreviewEnd() const {
     constexpr auto quiet=4*frame;
-    return !pending_cut_ && last_sound_>=rate*5/2 && last_sound_+quiet<direct_limit &&
+    return !pending_cut_ && last_sound_>=rate*5/2 && last_sound_+quiet<early_limit &&
            cursor_>=last_sound_+quiet ? last_sound_+quiet : 0;
   }
   bool QuietRemainder(const std::vector<std::int16_t>& pcm) const {

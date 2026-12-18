@@ -25,8 +25,7 @@ class ConfirmBox {
   void Hide();
   void SetSkin(UiSkin skin);
   void SetActivity(std::wstring activity);
-  void SetPreviewNotice(std::wstring notice);
-  void SetRecordingProgress(int seconds,bool quiet);
+  void SetRecordingProgress(int seconds);
   UiSkin skin() const { return skin_; }
   HWND hwnd() const { return hwnd_; }
   std::wstring StatusText() const;
@@ -40,10 +39,8 @@ class ConfirmBox {
   void* hook_self_ = nullptr;
   std::wstring text_;
   std::wstring activity_;
-  std::wstring preview_notice_;
   Phase phase_ = Phase::Pending;
   int recording_seconds_ = 0;
-  bool quiet_capture_ = false;
   bool error_ = false;
   bool editable_error_ = false;
   bool uncertain_ = false;
@@ -62,6 +59,7 @@ class ConfirmBox {
   UiSkin skin_ = UiSkin::Titanium;
   bool skin_loaded_ = false;
 
+  std::wstring DisplayText() const;
   void Paint();
   void Layout();
   void Scroll(int position);

@@ -1,8 +1,8 @@
 #pragma once
 
 // Public branding is separate from the stable TSF, pipe and user-data IDs.
-#define SIMPLE_VOICE_VERSION "0.2.0-rc.17"
-#define SIMPLE_VOICE_FILE_VERSION 0,2,0,17
+#define SIMPLE_VOICE_VERSION "0.2.0-rc.18"
+#define SIMPLE_VOICE_FILE_VERSION 0,2,0,18
 
 #ifndef RC_INVOKED
 inline constexpr char kProductName[] = "Simple Voice";

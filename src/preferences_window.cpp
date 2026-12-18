@@ -458,7 +458,7 @@ void PreviewEditor::Open(const std::string& current,const std::string& original,
   auto add=[&](const wchar_t* type,const wchar_t* text,int id,DWORD style) { return CreateWindowExW(type==std::wstring(L"EDIT")?WS_EX_CLIENTEDGE:0,type,text,WS_CHILD|WS_VISIBLE|style,0,0,0,0,hwnd_,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),klass.hInstance,nullptr); };
   edit_=add(L"EDIT",Utf8ToWide(current).c_str(),10,WS_TABSTOP|ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN|WS_VSCROLL);
   SendMessageW(edit_,EM_SETLIMITTEXT,16000,0);
-  status_=add(L"STATIC",insert_uncertain?L"上次写入结果待核实，请先核对正文。保存预览不会确认写入结果。":L"保存后回到输入位置，按 Enter 写入。Ctrl + Enter 保存，Esc 取消编辑。",11,0);
+  status_=add(L"STATIC",insert_uncertain?L"写入结果待核实":L"Ctrl + Enter 保存 · Esc 取消",11,0);
   restore_=add(L"BUTTON",L"恢复识别原文(&R)",12,WS_TABSTOP);
   copy_=add(L"BUTTON",L"复制(&C)",13,WS_TABSTOP);
   save_=add(L"BUTTON",L"保存预览(&S)",IDOK,WS_TABSTOP|BS_DEFPUSHBUTTON);
@@ -493,7 +493,7 @@ LRESULT CALLBACK PreviewEditor::Proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp)
     }
     if(message==WM_COMMAND) {
       switch(LOWORD(wp)) {
-        case 12: self->restored_=true;SetWindowTextW(self->edit_,Utf8ToWide(self->original_).c_str()); SetWindowTextW(self->status_,L"已恢复识别原文。核对后保存，再回到输入位置确认写入。"); break;
+        case 12: self->restored_=true;SetWindowTextW(self->edit_,Utf8ToWide(self->original_).c_str()); SetWindowTextW(self->status_,L"已恢复原文"); break;
         case 13: SetWindowTextW(self->status_,CopyUserText(hwnd,WindowText(self->edit_))?L"已复制预览文字。":L"复制失败，请稍后重试。"); break;
         case IDOK: {
           auto text=WideToUtf8(WindowText(self->edit_));

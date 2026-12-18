@@ -16,6 +16,12 @@ bool HasMixedChineseEnglish(const std::string& text) {
   }
   return false;
 }
+// The GPU quantization can change a word boundary inside a quotation, or
+// the case and punctuation of mixed scripts. Decode those segments on CPU.
+bool NeedsReferenceDecode(const std::string& text) {
+  return HasMixedChineseEnglish(text) ||
+      Utf8ToWide(text).find_first_of(L"\"“”‘’「」『』《》")!=std::wstring::npos;
+}
 namespace {
 std::wstring Content(const std::wstring& text) {
   std::wstring result;

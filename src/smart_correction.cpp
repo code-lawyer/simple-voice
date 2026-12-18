@@ -31,23 +31,26 @@ bool PermissionError(View before,View tail) {
 
 // Return the length of a dispensable phrase, never an arbitrary deletion.
 // The following value must still match the target literally.
-size_t Disfluency(View before,View tail,View target) {
+// An empty target asks whether any edit is possible before invoking the model.
+// SafeCorrection always supplies a nonempty candidate here.
+size_t Disfluency(View before,View tail,View target={}) {
+  const auto matches=[target](View prefix){return target.empty() || Begins(target,prefix);};
   if(Boundary(before)) {
     for(View filler:{L"嗯，",L"呃，",L"啊，",L"那个，",L"嗯嗯，"})
       if(Begins(tail,filler) && tail.size()>filler.size())return filler.size();
   }
   for(View word:{L"我们",L"你们",L"他们",L"这个",L"然后",L"就是",L"我想",L"可以"})
-    if(Boundary(before) && Begins(tail,word) && Begins(tail.substr(word.size()),word) && Begins(target,word))
+    if(Boundary(before) && Begins(tail,word) && Begins(tail.substr(word.size()),word) && matches(word))
       return word.size();
   const View days=L"一二三四五六日天";
   for(View unit:{L"周",L"星期",L"礼拜"}) {
-    if(!Begins(tail,unit) || !Begins(target,unit) || tail.size()<=unit.size() ||
+    if(!Begins(tail,unit) || !matches(unit) || tail.size()<=unit.size() ||
        days.find(tail[unit.size()])==View::npos || Ends(before,L"从"))continue;
     size_t start=unit.size()+1;
     for(View cue:{L"，啊不对，改成",L"，不对，改成",L"，不对，是",L"，说错了，改成",L"，不对，"}) {
       const auto n=start+cue.size();
       if(Begins(tail.substr(start),cue) && tail.size()>n+unit.size() && Begins(tail.substr(n),unit) &&
-         days.find(tail[n+unit.size()])!=View::npos && Begins(target,tail.substr(n,unit.size()+1)))return n;
+         days.find(tail[n+unit.size()])!=View::npos && matches(tail.substr(n,unit.size()+1)))return n;
     }
   }
   return 0;
@@ -68,6 +71,19 @@ bool CanCorrect(const std::string& text) {
   return text.find_first_not_of(" \r\n\t")!=std::string::npos &&
          !HasUnknownSpeech(text) && text.find('\0')==std::string::npos &&
          text.find("<|")==std::string::npos && WideToUtf8(Utf8ToWide(text))==text;
+}
+bool MayChangeTranscript(const std::string& text) {
+  if(!CanCorrect(text))return false;
+  const auto original=Utf8ToWide(text);
+  if(LiteralText(original))return false;
+  // Before the first edit the two strings must have the same prefix.
+  if(original.back()>=0x4e00 && original.back()<=0x9fff)return true;
+  const View source=original;
+  for(size_t i=0;i<source.size();++i) {
+    const auto before=source.substr(0,i),tail=source.substr(i);
+    if(Disfluency(before,tail) || (Begins(tail,L"全线不足") && PermissionError(before,tail)))return true;
+  }
+  return false;
 }
 bool SafeCorrection(const std::string& source,const std::string& candidate) {
   if(!CanCorrect(source) || !CanCorrect(candidate))return false;

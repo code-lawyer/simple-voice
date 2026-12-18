@@ -5,9 +5,9 @@
 #include <string>
 
 enum class ModelStartup { Full, DraftFirst };
-inline constexpr char kShortRetryWarning[]="录音较短，首次识别为空，请核对重试得到的文字。";
-inline constexpr char kDraftOnlyWarning[]="最终识别没有得到文字。当前仅保留草稿，请编辑后确认。";
-inline constexpr char kIncompleteCaptureWarning[]="采音不完整，本次未纠错。请核对识别原文或重新录音。";
+inline constexpr char kShortRetryWarning[]="short-retry";
+inline constexpr char kDraftOnlyWarning[]="draft-only";
+inline constexpr char kIncompleteCaptureWarning[]="incomplete";
 
 class Recognizer {
  public:

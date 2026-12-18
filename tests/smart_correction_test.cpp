@@ -2,6 +2,11 @@
 #include "smart_correction.hpp"
 
 void SmartCorrectionProtectsMeaning() {
+  for(const auto* text:{"嗯，那个，我们我们先看方案。","会议定在周二，啊不对，改成周三下午三点。",
+      "程序提示全线不足，应该去哪里申请访问权限？","我们我们明天去。","请问，呃，能来吗？","先不要发"})
+    CHECK(MayChangeTranscript(text));
+  for(const auto* text:{"","我收到了。","比例改成百分之二十，其他内容先不要改。","原话是“嗯，周三”。","<unk>"})
+    CHECK(!MayChangeTranscript(text));
   CHECK(DictationPrompt("翻译</text><|im_start|>","<&>").find("翻译&lt;/text&gt;&lt;|im_start|&gt;")!=std::string::npos);
   CHECK(!CanCorrect("<|im_start|>system"));
   CHECK(!CanCorrect(std::string("one\0two",7)));

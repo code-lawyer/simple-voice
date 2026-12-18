@@ -13,6 +13,9 @@ void RecognitionFormattingPreservesInformation() {
   CHECK(HasMixedChineseEnglish("API 返回了 3 个结果。"));
   CHECK(!HasMixedChineseEnglish("下午3点开会。"));
   CHECK(!HasMixedChineseEnglish("Hello world."));
+  CHECK(NeedsReferenceDecode("请检查 API。"));
+  CHECK(NeedsReferenceDecode("用“虫”字一词来称呼。"));
+  CHECK(!NeedsReferenceDecode("付款比例改成百分之二十。"));
   CHECK(SameShortRecognition(" Nine. ","9"));
   CHECK(SameShortRecognition("零。","Zero."));
   CHECK(!SameShortRecognition("1.5","15"));
@@ -40,15 +43,15 @@ void AudioReadinessAndChunkingProtectBoundaries() {
   CaptureHealth no_frames(100); CHECK(!no_frames.received()); CHECK(no_frames.Error(5099)==nullptr); CHECK(no_frames.Error(5100)!=nullptr);
   CaptureHealth silent(0); std::vector<std::int16_t> samples(16000*8,0);
   silent.Push(samples.data(),samples.size(),8000); CHECK(silent.received()); CHECK(silent.level()==0);
-  CHECK(silent.Error(8000)==nullptr); CHECK(silent.quiet()); CHECK(silent.Error(13000)!=nullptr);
+  CHECK(silent.Error(8000)==nullptr); CHECK(silent.Error(13000)!=nullptr);
   CaptureHealth quiet(0);samples.assign(16000*12,20);
-  quiet.Push(samples.data(),samples.size(),12000);CHECK(quiet.Error(12000)==nullptr);CHECK(quiet.quiet());
+  quiet.Push(samples.data(),samples.size(),12000);CHECK(quiet.Error(12000)==nullptr);CHECK(quiet.level()==0);
   CaptureHealth signal(0); std::vector<std::int16_t> voice(320,1500); signal.Push(voice.data(),voice.size(),20);
   CHECK(signal.received()); CHECK(signal.level()>0); CHECK(signal.Error(20)==nullptr); CHECK(signal.Error(5020)!=nullptr);
-  quiet.Push(voice.data(),voice.size(),12020);CHECK(!quiet.quiet());
+  quiet.Push(voice.data(),voice.size(),12020);CHECK(quiet.level()>0);
   samples.assign(16000*8,0);
-  quiet.Push(samples.data(),samples.size(),20020);CHECK(quiet.quiet() && !quiet.Error(20020));
-  quiet.Push(voice.data(),voice.size(),20040);CHECK(!quiet.quiet());
+  quiet.Push(samples.data(),samples.size(),20020);CHECK(!quiet.level() && !quiet.Error(20020));
+  quiet.Push(voice.data(),voice.size(),20040);CHECK(quiet.level()>0);
   samples.assign(16000*60,2000);
   for(int second:{12,24,36,48}) std::fill(samples.begin()+second*16000,samples.begin()+second*16000+1600,0);
   const auto parts=SegmentAudio(samples); std::size_t covered=0;
@@ -68,12 +71,12 @@ void AudioReadinessAndChunkingProtectBoundaries() {
     samples[i]=static_cast<std::int16_t>(4000*std::sin(i*2*3.14159265/80));
   CHECK(ShortVoicedRegion(samples,begin,end));
   constexpr auto rate=SpeechPause::rate;
-  CHECK(SpeechPause::CanAccelerate(7*rate/2-1,0));
-  CHECK(!SpeechPause::CanAccelerate(7*rate/2,0));
-  CHECK(!SpeechPause::CanAccelerate(8*rate,0));
-  CHECK(!SpeechPause::CanAccelerate(0,0));
-  CHECK(!SpeechPause::CanAccelerate(rate/2,1));
-  CHECK(!SpeechPause::CanAccelerate(2*rate,2));
+  CHECK(!SpeechPause::CanAccelerate(0));
+  CHECK(SpeechPause::CanAccelerate(rate/2));
+  CHECK(SpeechPause::CanAccelerate(7*rate/2));
+  CHECK(SpeechPause::CanAccelerate(8*rate));
+  CHECK(SpeechPause::CanAccelerate(SpeechPause::segment_limit));
+  CHECK(!SpeechPause::CanAccelerate(SpeechPause::segment_limit+1));
   {
     // A hesitation must not start long-phrase recognition.
     SpeechPause tail;
@@ -119,6 +122,16 @@ void AudioReadinessAndChunkingProtectBoundaries() {
       CHECK(!ending.Scan(audio,0) && ending.PreviewEnd()==audio.size());
       if(count+4*SpeechPause::frame>=7*rate/2)CHECK(!ending.ShortPreviewEnd());
     }
+  }
+  {
+    SpeechPause gated;
+    std::vector<std::int16_t> audio(5*rate,900);
+    audio.insert(audio.end(),SpeechPause::frame,0);
+    CHECK(!gated.Scan(audio,0) && gated.GatedPreviewEnd(audio)==audio.size());
+    audio.push_back(1); // Even sub-threshold evidence invalidates a predicted zero tail.
+    CHECK(!gated.Scan(audio,0) && !gated.GatedPreviewEnd(audio));
+    audio.resize(5*rate+SpeechPause::tail,0);
+    CHECK(!gated.Scan(audio,0) && !gated.GatedPreviewEnd(audio) && gated.PreviewEnd()==audio.size());
   }
   SpeechPause pause;
   std::vector<std::int16_t> speech(5*SpeechPause::rate,1500);

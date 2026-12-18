@@ -252,6 +252,7 @@ class FakeRecognizer : public Recognizer {
     const auto fixture=TestEnvironment(L"VOICEIME_TEST_CAPTURE");
     if(fixture==L"short-retry-warning") return kShortRetryWarning;
     if(fixture==L"draft-only-warning") return kDraftOnlyWarning;
+    if(fixture==L"incomplete-warning") return kIncompleteCaptureWarning;
     return {};
   }
 #endif
@@ -407,7 +408,6 @@ class Engine {
   std::atomic<bool> capture_ready_{false};
   std::atomic<int> input_level_{0};
   std::atomic<std::size_t> recorded_samples_{0};
-  std::atomic<bool> quiet_capture_{false};
   InputPreferences preferences_;
   std::wstring data_path_, preferences_path_;
   std::wstring model_settings_path_, speech_startup_path_;
@@ -453,7 +453,7 @@ class Engine {
   Rect caret_{0, 0, 0, 0};
   Rect window_rect_{0, 0, 0, 0};
   std::string mic_error_;
-  std::string preview_warning_;
+  bool draft_only_=false;
   std::atomic<bool> partial_posted_{false};
   bool practice_=false;
   std::wstring practice_result_;
@@ -641,15 +641,10 @@ void Engine::UpdateBox() {
   else if (waiting_for_model_) activity=session_.phase()==Phase::Finalizing?
       L"已停录 · 等待语音模型":L"正在收音 · 模型准备中";
   box_.SetActivity(std::move(activity));
-  box_.SetRecordingProgress(static_cast<int>(recorded_samples_/kRecordingSampleRate),quiet_capture_);
+  box_.SetRecordingProgress(static_cast<int>(recorded_samples_/kRecordingSampleRate));
   const bool has_preview = session_.phase() == Phase::Pending && !session_.box_text().empty();
-  const bool show_notice = has_preview && !insert_uncertain_;
-  box_.SetPreviewNotice(show_notice ? Utf8ToWide(mic_error_.empty() ? preview_warning_ : mic_error_) : L"");
-  std::string text=mic_error_.empty() || has_preview ? session_.box_text() : mic_error_;
-  if (text.empty() && session_.phase()==Phase::Listening) {
-    if (!capture_ready_) text="收到采样后即可开始说话";
-    else if (waiting_for_model_) text="可以继续说话，模型就绪后会识别已收到的语音。";
-  }
+  auto text=mic_error_.empty() || has_preview ? session_.box_text() : mic_error_;
+  if(text.empty() && session_.phase()==Phase::Listening && !capture_ready_)text="…";
   Rect caret{0, 0, 0, 0};
   Rect window = ForegroundClient();
   if (caret_known_) {
@@ -794,7 +789,7 @@ void Engine::StartFinalizer() {
     if(decoder.joinable())decoder.join();
     capture_ready_=false;input_level_=0;
     try { if(recognizer_ && (!buffer || !buffer->discarded())) final_result_=recognizer_->Finalize(!incomplete_capture_); }
-    catch(...) { final_error_="语音校准失败。可编辑已有草稿，或取消后重新录音。"; }
+    catch(...) { final_error_="转写失败"; }
     PostMessageW(box_.hwnd(),kFinalMessage,static_cast<WPARAM>(generation),0);
   });
 }
@@ -816,17 +811,16 @@ void Engine::PublishFinal(const std::string& final_text) {
   session_.OnFinal(final_text);
   const auto warning=recognizer_?recognizer_->TakeWarning():std::string{};
   review_short_retry_=warning==kShortRetryWarning;
-  preview_warning_=warning;
-  if(final_text.empty()) mic_error_=warning.empty()?"没有识别到文字。检查麦克风后重新录音。":warning;
-  else if(HasUnknownSpeech(final_text)) mic_error_="有内容无法识别。右键打开编辑预览，补全后再写入。";
-  else if(warning==kDraftOnlyWarning) mic_error_=warning;
+  draft_only_=warning==kDraftOnlyWarning;
+  if(final_text.empty()) mic_error_="未识别到语音";
+  else if(draft_only_ || HasUnknownSpeech(final_text)) mic_error_="待编辑";
   if(session_.phase()!=Phase::Idle) RequestCaret(); UpdateBox(); PublishPhase();
 }
 
 void Engine::StartRecording(ClientId origin) {
   review_draft_.clear(); review_recognized_.clear();review_preview_.clear();
   review_preview_epoch_=0; review_short_retry_=false;
-  preview_warning_.clear(); original_text_.clear();
+  draft_only_=false; original_text_.clear();
   StopCapture();
   const bool need_model=preparing_ || deferred_models_ || !recognizer_ || !recognizer_->Healthy() ||
       !SameModelRuntime(active_models_,models_);
@@ -846,7 +840,7 @@ void Engine::StartRecording(ClientId origin) {
   caret_known_=false;caret_process_=0;insert_uncertain_=false;
   session_.Hotkey();
   mic_error_.clear();
-  recorded_samples_=0; quiet_capture_=false;
+  recorded_samples_=0;
   capture_ready_=false; input_level_=0;
   partial_posted_ = false;
   finish_capture_=false;
@@ -1141,8 +1135,8 @@ void Engine::EditPreview() {
     if(session_.phase()!=Phase::Pending || queued_start_ || generation!=utterance_generation_) return;
     // Editing cannot prove whether a previous insertion reached its document.
     if(preview_editor_.Restored())review_preview_=original_text_;
-    session_.RestorePending(text); preview_warning_.clear();
-    mic_error_=HasUnknownSpeech(text)?"请补全无法识别的内容，再确认写入。":"";
+    session_.RestorePending(text); draft_only_=false;
+    mic_error_=HasUnknownSpeech(text)?"待编辑":"";
     UpdateBox(); PublishPhase();
   },insert_uncertain_);
 }
@@ -1174,14 +1168,14 @@ std::wstring Engine::Practice(int action) {
   }
   if(action==1) {
     if(!practice_ || session_.phase()!=Phase::Pending || session_.box_text().empty())return L"请等待最终预览后再确认。";
-    if(!mic_error_.empty())return L"请先编辑并核对预览中的异常内容，或取消后重新试用。";
+    if(!mic_error_.empty())return L"请编辑预览";
     session_.Enter();std::string text;
     if(!session_.TakeCommit(&text))return L"文字尚未准备好。";
     session_.ConfirmInserted();std::string ignored;session_.TakeLexiconWrite(&ignored);
     practice_=false;practice_result_=L"已确认（仅本页）：\r\n"+Utf8ToWide(text);mic_error_.clear();
     UpdateBox();PublishPhase();return L"试用完成。日常输入时，确认文字会写入当前应用。";
   }
-  if(practice_ && session_.can_finalize()) {BeginFinalize();UpdateBox();return L"正在校准，请等待最终预览。";}
+  if(practice_ && session_.can_finalize()) {BeginFinalize();UpdateBox();return L"正在转写";}
   if(session_.phase()!=Phase::Idle || finalize_thread_.joinable())return L"请先完成或取消当前语音。";
   practice_=true;practice_result_.clear();++utterance_generation_;
   StartRecording(0);UpdateBox();PublishPhase();return L"收到麦克风采样后开始说话。再次点击可停录预览。";
@@ -1189,13 +1183,12 @@ std::wstring Engine::Practice(int action) {
 std::wstring Engine::PracticeStatus() const {
   if(!practice_)return practice_result_.empty()?L"点击开始后才会打开麦克风；试用结果仅显示在本页。":practice_result_;
   const auto text=Utf8ToWide(session_.box_text());
-  if(!mic_error_.empty())return Utf8ToWide(mic_error_)+L"\r\n"+text;
+  if(!mic_error_.empty())return text.empty()?Utf8ToWide(mic_error_):text;
   if(session_.phase()==Phase::Listening) return (!capture_ready_?L"正在连接麦克风…\r\n":
       waiting_for_model_?L"正在收音 · 模型准备中\r\n":L"正在听…\r\n")+text;
-  if(session_.phase()==Phase::Finalizing)return (waiting_for_model_?L"已停录 · 等待语音模型\r\n":L"正在校准，请稍候…\r\n")+text;
+  if(session_.phase()==Phase::Finalizing)return (waiting_for_model_?L"已停录 · 等待语音模型\r\n":L"正在转写\r\n")+text;
   if(session_.phase()==Phase::Stopped)return (stopped_notice_.empty()?L"已达到 10 分钟上限":stopped_notice_)+L"。点击“校准试用录音”。\r\n"+text;
-  if(!preview_warning_.empty()) return Utf8ToWide(preview_warning_)+L"\r\n"+text;
-  return L"最终预览；确认后只显示在本页：\r\n"+text;
+  return text;
 }
 ModelActionResult Engine::UseModel(const ModelSettings& choice,bool allow_download) {
   if(preparing_ || downloading_)return {L"已有模型任务正在进行，请等待或取消任务。"};
@@ -1473,7 +1466,7 @@ void Engine::OnPipe(ClientId sender, const Message& message, bool resumed) {
   preview_editor_.Close(); original_text_.clear();
   if(finalize_thread_.joinable()) {
     queued_start_=sender; session_.RestorePending("");
-    mic_error_="正在结束上一段识别，请稍候。Esc 取消。";
+    mic_error_="正在结束上一段识别";
     listening_started_=GetTickCount64(); UpdateBox(); PublishPhase(); return;
   }
   StartRecording(sender);
@@ -1572,7 +1565,7 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
       model_error_=prepared_error_.empty()?"语音模型未能准备，请重试或重新下载。":prepared_error_;
       model_notice_=Utf8ToWide(model_error_);
       if(!quiet_preload && (waiting_for_model_ || session_.phase()==Phase::Idle) &&
-         (!recognizer_ || !recognizer_->Healthy()))mic_error_=model_error_;
+         (!recognizer_ || !recognizer_->Healthy()))mic_error_="语音模型未能准备";
     }
     activating_model_=false;
     try { FlushReviewHints(); } catch (const std::exception& error) { LexiconWarning(error.what()); }
@@ -1593,7 +1586,7 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
         ++capture_generation_;
         DiscardCapture();
         session_.RestorePending("");
-        mic_error_=model_error_;
+        mic_error_="语音模型未能准备";
         PublishPhase();
       }
     }
@@ -1642,7 +1635,7 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
   }
   if (message == kCaptureLimitMessage) {
     if (static_cast<int>(wparam) == capture_generation_) {
-      if(lparam) stopped_notice_=L"识别缓冲已满 · 已保留 "+std::to_wstring(recorded_samples_.load()/kRecordingSampleRate)+L" 秒语音";
+      if(lparam) stopped_notice_=L"收音已停止";
       OnCaptureLimit();
     }
     return 0;
@@ -1650,7 +1643,7 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
   if (message == kCaptureErrorMessage || message == kDeviceErrorMessage) {
     if (static_cast<int>(wparam) == capture_generation_ && (session_.can_finalize() || session_.phase()==Phase::Finalizing)) {
       if(message==kDeviceErrorMessage && recorded_samples_>0) {
-        stopped_notice_=L"麦克风已中断 · 已保留本次采音";
+        stopped_notice_=L"麦克风已断开";
         OnCaptureLimit();
         return 0;
       }
@@ -1723,8 +1716,8 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
     if(id==kCopyCommand) { CopyUserText(hwnd,Utf8ToWide(session_.box_text())); return 0; }
     if(id==kRestoreCommand && session_.phase()==Phase::Pending && !original_text_.empty()) {
       review_preview_=original_text_;
-      session_.RestorePending(original_text_); mic_error_=HasUnknownSpeech(original_text_)?"请编辑无法识别的内容，再确认写入。":"";
-      if (mic_error_.empty() && preview_warning_ == kDraftOnlyWarning) mic_error_=preview_warning_;
+      session_.RestorePending(original_text_);
+      mic_error_=draft_only_ || HasUnknownSpeech(original_text_)?"待编辑":"";
       UpdateBox(); PublishPhase(); return 0;
     }
 
@@ -1945,7 +1938,7 @@ bool Engine::AcceptCaptureAudio(const std::int16_t* samples,std::size_t count,in
   const auto accepted=budget.Take(written.samples);
   if(!accepted) return false;
   health.Push(samples,accepted,GetTickCount64());
-  input_level_=health.level(); quiet_capture_=health.quiet();
+  input_level_=health.level();
   recorded_samples_=budget.samples();
   if(!tail && !capture_ready_.exchange(true)) PostMessageW(box_.hwnd(),kCaptureReadyMessage,generation,0);
   if(budget.full() || written.full) {
@@ -1962,7 +1955,7 @@ bool Engine::ResetDecoder(int generation) {
   catch(...) {
     recognizer_->Cancel();
     PostMessageW(box_.hwnd(),kCaptureErrorMessage,generation,
-        reinterpret_cast<LPARAM>("模型未能开始本次识别。请重新准备模型或更换模型。"));
+        reinterpret_cast<LPARAM>("模型未能开始识别"));
     return false;
   }
 }
@@ -1972,7 +1965,7 @@ bool Engine::FeedDecoder(const std::int16_t* samples,std::size_t count,int gener
   if(!recognizer_->Healthy()) {
     stop_capture_=true;
     PostMessageW(box_.hwnd(),kCaptureErrorMessage,generation,
-        reinterpret_cast<LPARAM>("识别模型已中断，草稿会保留。请重新录音或更换模型。"));
+        reinterpret_cast<LPARAM>("识别已中断"));
     return false;
   }
   if(changed && !partial_posted_.exchange(true)) PostMessageW(box_.hwnd(),kPartialMessage,generation,0);
@@ -2040,7 +2033,7 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
     fail("未能打开麦克风。");
   } else if (FAILED(microphone.empty()?enumerator->GetDefaultAudioEndpoint(eCapture,eConsole,&device):
       enumerator->GetDevice(microphone.c_str(),&device)) || device == nullptr) {
-    fail("麦克风不可用。请在设置中选择可用设备，或重新连接后重试。");
+    fail("麦克风不可用");
   } else if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client))) ||
              client == nullptr || FAILED(client->GetMixFormat(&format)) || format == nullptr) {
     fail("未能打开麦克风。");
@@ -2059,7 +2052,7 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
   if (started) {
     if (format->nSamplesPerSec == 0 || format->nSamplesPerSec > 384000 ||
         (IsFloatFormat(format)?format->wBitsPerSample!=32:(format->wBitsPerSample!=16 && format->wBitsPerSample!=32))) {
-      fail("麦克风采样格式暂不支持，请更换输入设备。");
+      fail("麦克风格式不支持");
     } else resampler = std::make_unique<Resampler16k>(format->nSamplesPerSec);
   }
   auto read_packets=[&](bool draining) {

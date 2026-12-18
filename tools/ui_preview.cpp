@@ -238,15 +238,15 @@ int main(int argc, char** argv) {
     ConfirmBox box;
     if (!box.Create(GetModuleHandleW(nullptr), Hook, nullptr)) ok = false;
     box.ShowText("", {160,200,1,22}, {100,100,1000,700}, Phase::Listening);
-    check(box.HintText().find(L"停顿不会结束")!=std::wstring::npos,"recording explains manual stop instead of a silence timer");
-    box.SetRecordingProgress(61,false);
+    check(box.HintText()==L"Enter 停录 · Esc 取消","recording only lists the available actions");
+    box.SetRecordingProgress(61);
     check(box.StatusText().find(L"01:01 / 10:00")!=std::wstring::npos,"recording clock continues beyond the former one-minute limit");
     ok = Save(box.hwnd(), output / "voice-empty.png") && ok;
-    box.SetRecordingProgress(575,false);
+    box.SetRecordingProgress(575);
     check(box.StatusText().find(L"即将到时")!=std::wstring::npos,"the last 30 seconds announce the recording limit");
     ok = Save(box.hwnd(), output / "voice-limit-warning.png") && ok;
     box.ShowText("保留的录音草稿", {160,200,1,22}, {100,100,1000,700}, Phase::Stopped);
-    check(box.HintText().find(L"开始校准")!=std::wstring::npos && box.HintText().find(L"写入")==std::wstring::npos,
+    check(box.HintText().find(L"转写")!=std::wstring::npos && box.HintText().find(L"写入")==std::wstring::npos,
           "limit-stopped capture asks for calibration, never insertion of an unfinished draft");
     ok = Save(box.hwnd(), output / "voice-stopped.png") && ok;
     box.ShowText("", {160,200,1,22}, {100,100,1000,700}, Phase::Pending);
@@ -255,8 +255,8 @@ int main(int argc, char** argv) {
     box.ShowText("这段文字正在写入。", {160,200,1,22}, {100,100,1000,700}, Phase::Committing);
     check(box.HintText().find(L"Esc")==std::wstring::npos,"in-flight insert does not promise cancellation");
     ok = Save(box.hwnd(), output / "voice-writing.png") && ok;
-    box.ShowText("请先查看正文中是否已经出现这段文字。", {160,200,1,22}, {100,100,1000,700}, Phase::Pending,false,true);
-    check(box.HintText().find(L"核对正文")!=std::wstring::npos,"uncertain insertion explains duplicate prevention");
+    box.ShowText("这段文字已提交。", {160,200,1,22}, {100,100,1000,700}, Phase::Pending,false,true);
+    check(box.StatusText()==L"写入结果待核实" && box.HintText()==L"Enter 重试 · Esc 关闭","uncertain insertion keeps a distinct retry status");
     ok = Save(box.hwnd(), output / "voice-uncertain.png") && ok;
     box.ShowText("明天下午三点，我们在会议室讨论新方案。", {160,200,1,22}, {100,100,1000,700});
     ok = Save(box.hwnd(), output / "voice-text.png") && ok;
@@ -266,12 +266,9 @@ int main(int argc, char** argv) {
     check(box.HintText().find(L"设置")!=std::wstring::npos && box.HintText().find(L"编辑")==std::wstring::npos,
           "device error offers the available settings action");
     ok = Save(box.hwnd(), output / "voice-error.png") && ok;
-    box.SetPreviewNotice(L"短录音经过重试，请核对写法。");
     box.ShowText("明天下午三点。", {160,200,1,22}, {100,100,1000,700});
-    check(box.HintText().find(L"重试")!=std::wstring::npos && box.HintText().find(L"确认写入")!=std::wstring::npos,
-          "a usable final transcript keeps its warning and confirmation hint");
-    ok=Save(box.hwnd(),output/"voice-review-notice.png") && ok;
-    box.SetPreviewNotice({});
+    check(box.HintText()==L"Enter 写入 · 右键编辑 / 复制 · Esc 取消",
+          "a usable final transcript only lists actions");
     std::string long_text;
     for (int n = 0; n < 50; ++n) long_text += "这是一段用于检查长文本边界的语音内容，必须能够完整查看并确认。";
     long_text += "全文结束：验收尾句。";
