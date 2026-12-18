@@ -1,6 +1,6 @@
-Simple Voice / 轻音输入法 0.2.0-rc.18
+Simple Voice / 轻音输入法 1.0.0
 
-Windows x64 预发布版。内置 Qwen3 可自动使用 GPU 识别长短句和续段。预览默认使用本地智能纠错，需要整理时交给 4B 处理。核对后按 Enter 写入。
+Windows x64 正式版（未签名）。内置 Qwen3 可自动使用 GPU 识别长短句和续段。预览默认使用本地智能纠错，需要整理时交给 4B 处理。核对后按 Enter 写入。
 
 1. 将整个压缩包解压到长期保留的文件夹。不要在 ZIP 中直接运行。
 2. 如果没有安装 Microsoft Visual C++ x64 运行库，请先安装：
@@ -18,7 +18,7 @@ uninstall.cmd：取消注册；注销再登录后可删除程序文件夹，个�
 安装后请不要移动本文件夹。更新时使用新目录，注册后重启 Windows。回滚时先卸载新版并重启，再安装旧版。
 模型下载完成后可以离线使用。当前仅 Windows Intel/AMD x64。
 建议 16 GB 内存、16 GB 可用磁盘。显卡定稿和纠错额外下载合计约 3.17 GiB，按设备能力准备。中断后运行 check.cmd 重试。
-这是未签名的发布候选；真人麦克风与浏览器/Codex 场景仍待现场验收。
+仅 1.0.0 正式版允许未签名发布。真人麦克风、浏览器/Codex 和完整 Windows 兼容矩阵尚未完成验收。
 
 项目：https://github.com/code-lawyer/simple-voice
 说明：README.md

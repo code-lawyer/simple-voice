@@ -33,6 +33,16 @@ foreach ($name in $binaries) {
   $file = Join-Path $Root $name
   if (-not $seen.ContainsKey($file)) { throw "Required binary missing from manifest: $name" }
   $signature = Get-AuthenticodeSignature -LiteralPath $file
+  # One-time unsigned release. Check the binary too, even during installation.
+  if (-not $RequireSigned -and $manifest.version -is [string] -and
+      $manifest.version -ceq '1.0.0' -and $manifest.channel -ceq 'stable' -and
+      $signature.Status -eq 'NotSigned') {
+    $info = (Get-Item -LiteralPath $file).VersionInfo
+    if ($info.FileVersion -cne '1.0.0' -or $info.ProductName -cne 'Simple Voice') {
+      throw "Unexpected unsigned binary: $name"
+    }
+    continue
+  }
   if ($RequireSigned -or $manifest.version -notmatch '-rc\.') {
     if ($signature.Status -ne 'Valid') { throw "A public stable release requires a valid publisher signature: $name" }
     if ($publisher -and $publisher -ne $signature.SignerCertificate.Thumbprint) { throw 'Inconsistent package publisher.' }

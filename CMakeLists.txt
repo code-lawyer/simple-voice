@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(SimpleVoice VERSION 0.2.0 LANGUAGES C CXX)
+project(SimpleVoice VERSION 1.0.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MINGW OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Simple Voice currently requires Windows x64 and a MinGW-w64 toolchain.")
 endif()

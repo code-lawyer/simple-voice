@@ -12,9 +12,9 @@ Windows 本地拼音与中英语音输入法。干净的界面，明确的确认
 
 </div>
 
-**[下载已发布的预览版](https://github.com/code-lawyer/simple-voice/releases)** · Windows x64，未签名
+**[下载 v1.0.0 正式版](https://github.com/code-lawyer/simple-voice/releases/latest)** · Windows x64，未签名
 
-本版的内置 Qwen3 可以用 GPU 识别短句、长句和分段后的续句。遇到中英混说、引文或 GPU 不可用时，自动回到 CPU。默认本地智能纠错，核对预览后按 Enter 写入，右键可编辑或恢复原文。[本版说明](docs/releases/v0.2.0-rc.18.md) · [检查记录](docs/releases/v0.2.0-rc.18-validation.md)
+本版的内置 Qwen3 可以用 GPU 识别短句、长句和分段后的续句。遇到中英混说、引文或 GPU 不可用时，自动回到 CPU。默认本地智能纠错，核对预览后按 Enter 写入，右键可编辑或恢复原文。[本版说明](docs/releases/v1.0.0.md) · [检查记录](docs/releases/v1.0.0-validation.md)
 
 切换到轻音输入法后，Windows 任务栏会显示「声核」标识，旁边的「中」或「A」表示当前输入模式。点击模式图标可以切换中英文。[任务栏实拍](docs/design/brand/windows-taskbar.png)
 
@@ -124,7 +124,7 @@ Windows 本地拼音与中英语音输入法。干净的界面，明确的确认
 
 已知限制：很短的英语数字可能漏识别；噪声中文数字有时中文优先配置更好；纯词库整句候选仍有歧义。
 本轮真人麦克风、浏览器/Codex 实际编辑、物理跨屏与屏幕阅读器验收后置。
-当前未代码签名，不支持 32 位应用、ARM64、macOS 或 Linux。特殊控件、游戏及跨权限输入未完成兼容验证。
+仅 v1.0.0 正式版允许未签名发布。真人麦克风、浏览器和 Codex 输入、完整 Windows 兼容矩阵仍待验收。当前不支持 32 位应用、ARM64、macOS 或 Linux。特殊控件、游戏及跨权限输入未完成兼容验证。
 提交问题请注明版本、Windows 与应用、步骤；不要上传私密录音或个人词库。
 
 ## 开发与许可
