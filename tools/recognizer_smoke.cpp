@@ -51,9 +51,13 @@ static ModelSettings selected;
 static bool isolated=false;
 static bool realtime=false;
 static std::unique_ptr<Recognizer> MakeTestRecognizer(bool chinese=false) {
-  if(!isolated)return MakeSherpaRecognizer("models",chinese);
-  std::string error;auto result=MakeWorkerRecognizer("models",selected,&error);
-  if(!result)std::fprintf(stderr,"%s\n",error.c_str());return result;
+  ModelSettings settings = selected;
+  if (chinese) settings.model = SpeechModel::ChineseLegacy;
+  std::string error;
+  auto result = isolated ? MakeWorkerRecognizer("models", settings, &error)
+                         : MakeSherpaRecognizer("models", settings, &error);
+  if (!result && !error.empty()) std::fprintf(stderr, "%s\n", error.c_str());
+  return result;
 }
 static int Corpus(const char* path,bool chinese) {
   using Clock=std::chrono::steady_clock;

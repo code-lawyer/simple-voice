@@ -1,4 +1,6 @@
 #include "review_window.hpp"
+#include "brand_icon.hpp"
+#include "ui_controls.hpp"
 #include "utf8.hpp"
 #include <ctime>
 #include <stdexcept>
@@ -45,6 +47,7 @@ void WordReviewWindow::Open(HWND owner,Lexicon& db,Code code,Save save,std::func
   db_=&db; code_=std::move(code); save_=std::move(save); failed_=std::move(failed);
   INITCOMMONCONTROLSEX cc{sizeof(cc),ICC_LISTVIEW_CLASSES}; InitCommonControlsEx(&cc);
   WNDCLASSW wc{}; wc.lpfnWndProc=Proc;wc.hInstance=GetModuleHandleW(nullptr);
+  wc.hIcon=LoadIconW(wc.hInstance,MAKEINTRESOURCEW(IDI_SIMPLE_VOICE));
   wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.lpszClassName=L"SimpleVoiceWordReview";
   wc.hbrBackground=GetSysColorBrush(COLOR_WINDOW); RegisterClassW(&wc);
   hwnd_=CreateWindowExW(WS_EX_CONTROLPARENT,wc.lpszClassName,L"轻音输入法 · 最近七天",
@@ -59,11 +62,11 @@ void WordReviewWindow::Open(HWND owner,Lexicon& db,Code code,Save save,std::func
   add(Collect,L"BUTTON",L"收集最近七天的候选词(&T)",BS_AUTOCHECKBOX|WS_TABSTOP);
   add(Clear,L"BUTTON",L"清空待审记录",WS_TABSTOP);
   add(Status,L"STATIC",L"",SS_LEFT);
-  add(FilterLabel,L"STATIC",L"筛选(&L)",SS_LEFTNOWORDWRAP);
+  add(FilterLabel,L"STATIC",L"筛选(&L)",SS_OWNERDRAW);
   HWND filter=add(Filter,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP);
   for(auto s:{L"常用词",L"待核对",L"全部候选"}) SendMessageW(filter,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(s));
   SendMessageW(filter,CB_SETCURSEL,0,0);
-  add(QueryLabel,L"STATIC",L"搜索(&F)",SS_LEFTNOWORDWRAP);add(Query,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP);
+  add(QueryLabel,L"STATIC",L"搜索(&F)",SS_OWNERDRAW);add(Query,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP);
   add(Refresh,L"BUTTON",L"刷新",WS_TABSTOP);
   list_=add(List,WC_LISTVIEWW,L"待审词语",LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS|WS_TABSTOP|WS_BORDER);
   ListView_SetExtendedListViewStyle(list_,LVS_EX_CHECKBOXES|LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
@@ -75,14 +78,16 @@ void WordReviewWindow::Open(HWND owner,Lexicon& db,Code code,Save save,std::func
   }
   add(Empty,L"STATIC",L"",WS_BORDER|SS_CENTER|SS_CENTERIMAGE|SS_NOPREFIX);
   add(PageInfo,L"STATIC",L"",SS_LEFT);add(Prev,L"BUTTON",L"上一页",WS_TABSTOP);add(Next,L"BUTTON",L"下一页",WS_TABSTOP);
-  add(ExampleLabel,L"STATIC",L"出现时的短例(&E)",0);
+  add(ExampleLabel,L"STATIC",L"出现时的短例(&E)",SS_OWNERDRAW);
   add(Example,L"EDIT",L"",ES_AUTOHSCROLL|ES_READONLY|ES_NOHIDESEL|WS_TABSTOP);
   add(FromExample,L"BUTTON",L"用选区补词",WS_TABSTOP);
-  add(WordLabel,L"STATIC",L"保存的词语(&W)",0); add(Word,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP);
-  add(CodeLabel,L"STATIC",L"拼音输入码(&P)",0);add(review_control::Code,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP);
+  add(WordLabel,L"STATIC",L"保存的词语(&W)",SS_OWNERDRAW); add(Word,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP);
+  add(CodeLabel,L"STATIC",L"拼音输入码(&P)",SS_OWNERDRAW);add(review_control::Code,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP);
   add(Speech,L"BUTTON",L"这个词也用于语音识别（Qwen3）",BS_AUTOCHECKBOX|WS_TABSTOP);
   add(Feedback,L"STATIC",L"",SS_LEFT);add(review_control::Save,L"BUTTON",L"保存已勾选",BS_DEFPUSHBUTTON|WS_TABSTOP);
   add(Skip,L"BUTTON",L"略过已勾选",WS_TABSTOP);add(review_control::Close,L"BUTTON",L"关闭",WS_TABSTOP);
+  BOOL cues=FALSE; SystemParametersInfoW(SPI_GETKEYBOARDCUES,0,&cues,0);
+  if(!cues) SendMessageW(hwnd_,WM_CHANGEUISTATE,MAKEWPARAM(UIS_SET,UISF_HIDEACCEL),0);
   SendDlgItemMessageW(hwnd_,Word,EM_SETLIMITTEXT,128,0);
   SendDlgItemMessageW(hwnd_,Query,EM_SETLIMITTEXT,128,0);
   SendDlgItemMessageW(hwnd_,review_control::Code,EM_SETLIMITTEXT,256,0);
@@ -113,16 +118,20 @@ void WordReviewWindow::Layout() {
   auto move=[&](int id,int x,int y,int width,int height) {
     MoveWindow(GetDlgItem(hwnd_,id),UiPx(x,dpi_),UiPx(y-offset,dpi_),UiPx(std::max(1,width),dpi_),UiPx(height,dpi_),TRUE);
   };
-  if(!font_) font_=UiFont(14,dpi_);
-  for(int id=Collect;id<=FilterLabel;++id) SendDlgItemMessageW(hwnd_,id,WM_SETFONT,reinterpret_cast<WPARAM>(font_),TRUE);
-  for(int id:{Query,Example,Word,review_control::Code})
-    SendDlgItemMessageW(hwnd_,id,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(UiPx(5,dpi_),UiPx(5,dpi_)));
-  move(Collect,margin,10,w-148,27);move(Clear,right-110,8,110,29);move(Status,margin,42,w-2*margin,23);
-  move(FilterLabel,margin,79,56,23);move(Filter,margin+56,74,101,145);
-  move(QueryLabel,margin+168,79,57,23);move(Query,margin+226,73,right-74-(margin+226),28);move(Refresh,right-65,73,65,28);
+  if(!font_) {
+    font_=UiFont(14,dpi_);
+    for(int id=Collect;id<=FilterLabel;++id) SendDlgItemMessageW(hwnd_,id,WM_SETFONT,reinterpret_cast<WPARAM>(font_),FALSE);
+    for(int id:{Query,Example,Word,review_control::Code})
+      SendDlgItemMessageW(hwnd_,id,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(UiPx(6,dpi_),UiPx(6,dpi_)));
+  }
+  move(Collect,margin,12,w-148,26);move(Clear,right-112,10,112,30);move(Status,margin,43,w-2*margin,22);
+  move(FilterLabel,margin,78,44,24);move(Filter,margin+46,74,104,145);
+  move(QueryLabel,margin+162,78,44,24);move(Query,margin+208,73,right-76-(margin+208),28);move(Refresh,right-68,73,68,28);
   move(List,margin,listTop,w-2*margin,listBottom-listTop);
   move(Empty,margin,listTop,w-2*margin,listBottom-listTop);
-  const int room=w-2*margin-6;int sizes[]={room*36/100,room*11/100,room*19/100,room*34/100-12};
+  const int room=w-2*margin-4;
+  const int c0=room*36/100, c1=room*11/100, c2=room*19/100;
+  int sizes[]={c0,c1,c2,std::max(80,room-c0-c1-c2)};
   for(int i=0;i<4;++i) ListView_SetColumnWidth(list_,i,UiPx(std::max(38,sizes[i]),dpi_));
   move(Prev,right-155,listBottom+4,74,27);move(Next,right-74,listBottom+4,74,27);
   move(PageInfo,margin,listBottom+7,w-210,22);
@@ -131,7 +140,7 @@ void WordReviewWindow::Layout() {
   const int col=(w-2*margin-12)/2;
   move(WordLabel,margin,y+54,col,20);move(CodeLabel,margin+col+12,y+54,col,20);
   move(Word,margin,y+75,col,28);move(review_control::Code,margin+col+12,y+75,col,28);
-  move(Speech,margin,y+109,w-2*margin,28);move(Feedback,margin,y+142,w-2*margin,39);
+  move(Speech,margin,y+109,w-2*margin,26);move(Feedback,margin,y+142,w-2*margin,39);
   move(review_control::Save,margin,footer,135,33);move(Skip,margin+144,footer,110,33);move(review_control::Close,right-74,footer,74,33);
   laying_out_=false;
 }
@@ -296,6 +305,12 @@ void WordReviewWindow::Command(int id,int event) {
 }
 bool WordReviewWindow::Translate(MSG* msg) {
   if(!hwnd_ || (msg->hwnd!=hwnd_ && !IsChild(hwnd_,msg->hwnd))) return false;
+  if(msg->message==WM_SYSCHAR || (msg->message==WM_SYSKEYDOWN && msg->wParam==VK_MENU))
+    SendMessageW(hwnd_,WM_CHANGEUISTATE,MAKEWPARAM(UIS_CLEAR,UISF_HIDEACCEL),0);
+  else if(msg->message==WM_LBUTTONDOWN) {
+    BOOL cues=FALSE; SystemParametersInfoW(SPI_GETKEYBOARDCUES,0,&cues,0);
+    if(!cues) SendMessageW(hwnd_,WM_CHANGEUISTATE,MAKEWPARAM(UIS_SET,UISF_HIDEACCEL),0);
+  }
   if(msg->message==WM_KEYDOWN && msg->wParam==VK_ESCAPE) {
     if(SendDlgItemMessageW(hwnd_,Filter,CB_GETDROPPEDSTATE,0,0)) SendDlgItemMessageW(hwnd_,Filter,CB_SHOWDROPDOWN,FALSE,0);
     else Close();
@@ -312,7 +327,64 @@ LRESULT CALLBACK WordReviewWindow::Proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) 
   if(self) try {
     switch(msg) {
       case WM_COMMAND:self->Command(LOWORD(wp),HIWORD(wp));return 0;
-      case WM_NOTIFY:if(reinterpret_cast<NMHDR*>(lp)->idFrom==List && reinterpret_cast<NMHDR*>(lp)->code==LVN_ITEMCHANGED) self->Notify(*reinterpret_cast<NMLISTVIEW*>(lp));return 0;
+      case WM_DRAWITEM: {
+        const auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        if(item.CtlType==ODT_STATIC) {
+          const auto colors=UiPalette(UiSkin::Titanium);
+          HDC dc=item.hDC; const int saved=SaveDC(dc);
+          UiFill(dc,item.rcItem,GetSysColor(COLOR_WINDOW));
+          SetBkMode(dc,TRANSPARENT);
+          SetTextColor(dc,IsWindowEnabled(item.hwndItem)?colors.text:GetSysColor(COLOR_GRAYTEXT));
+          SelectObject(dc,self->font_);
+          BOOL always=FALSE; SystemParametersInfoW(SPI_GETKEYBOARDCUES,0,&always,0);
+          const bool show_keys=always || !(SendMessageW(hwnd,WM_QUERYUISTATE,0,0)&UISF_HIDEACCEL);
+          RECT r=item.rcItem;
+          const auto caption=UiDisplayCaption(self->Text(static_cast<int>(item.CtlID)),show_keys);
+          DrawTextW(dc,caption.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|(show_keys?0:DT_HIDEPREFIX));
+          RestoreDC(dc,saved);
+          return TRUE;
+        }
+        break;
+      }
+      case WM_NOTIFY: {
+        auto* hdr=reinterpret_cast<NMHDR*>(lp);
+        if(hdr->idFrom==List && hdr->code==LVN_ITEMCHANGED) { self->Notify(*reinterpret_cast<NMLISTVIEW*>(lp)); return 0; }
+        const bool is_btn = hdr->idFrom==review_control::Save || hdr->idFrom==Collect || hdr->idFrom==Speech ||
+            hdr->idFrom==Clear || hdr->idFrom==Refresh || hdr->idFrom==Prev || hdr->idFrom==Next ||
+            hdr->idFrom==FromExample || hdr->idFrom==Skip || hdr->idFrom==review_control::Close;
+        if(hdr->code==NM_CUSTOMDRAW && is_btn) {
+          const auto& item=*reinterpret_cast<NMCUSTOMDRAW*>(lp);
+          if(item.dwDrawStage!=CDDS_PREPAINT) return CDRF_DODEFAULT;
+          const auto colors=UiPalette(UiSkin::Titanium);
+          if(colors.high_contrast) return CDRF_DODEFAULT;
+          const bool enabled=IsWindowEnabled(item.hdr.hwndFrom)!=FALSE;
+          const bool is_save=hdr->idFrom==review_control::Save;
+          const bool is_check=hdr->idFrom==Collect || hdr->idFrom==Speech;
+          BOOL always=FALSE; SystemParametersInfoW(SPI_GETKEYBOARDCUES,0,&always,0);
+          const bool show_keys=always || !(SendMessageW(hwnd,WM_QUERYUISTATE,0,0)&UISF_HIDEACCEL);
+          const auto state=SendMessageW(item.hdr.hwndFrom,WM_QUERYUISTATE,0,0);
+          const bool focused=GetFocus()==item.hdr.hwndFrom && !(state&UISF_HIDEFOCUS);
+          const bool pressed=(item.uItemState&CDIS_SELECTED)!=0, hot=(item.uItemState&CDIS_HOT)!=0;
+          const COLORREF win_bg=GetSysColor(COLOR_WINDOW);
+          if(is_save && enabled) {
+            UiDrawPrimaryButton(item.hdc,item.rc,self->font_,self->dpi_,colors,self->Text(review_control::Save),hot,pressed,focused,show_keys,win_bg);
+          } else if(is_check) {
+            const bool checked=SendMessageW(item.hdr.hwndFrom,BM_GETCHECK,0,0)==BST_CHECKED;
+            UiDrawTealCheckbox(item.hdc,item.rc,self->font_,self->dpi_,colors,self->Text(static_cast<int>(hdr->idFrom)),
+                               checked,enabled,hot,pressed,focused,show_keys,win_bg);
+          } else {
+            UiDrawSecondaryButton(item.hdc,item.rc,self->font_,self->dpi_,colors,self->Text(static_cast<int>(hdr->idFrom)),
+                                  enabled,hot,pressed,focused,show_keys,win_bg);
+          }
+          return CDRF_SKIPDEFAULT;
+        }
+        break;
+      }
+      case WM_UPDATEUISTATE: {
+        const auto result=DefWindowProcW(hwnd,msg,wp,lp);
+        if(HIWORD(wp)&UISF_HIDEACCEL) RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+        return result;
+      }
       case WM_SIZE:self->Layout();return 0;
       case WM_TIMER:if(wp==1) self->Reload();return 0;
       case WM_VSCROLL:{
@@ -331,7 +403,12 @@ LRESULT CALLBACK WordReviewWindow::Proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) 
         auto* r=reinterpret_cast<RECT*>(lp);SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);self->Layout();if(old)DeleteObject(old);return 0;}
       case WM_SYSCOLORCHANGE:case WM_SETTINGCHANGE:self->UpdateColors();break;
       case WM_CTLCOLORSTATIC:case WM_CTLCOLORBTN:{auto dc=reinterpret_cast<HDC>(wp);
-        SetTextColor(dc,GetSysColor(IsWindowEnabled(reinterpret_cast<HWND>(lp))?COLOR_WINDOWTEXT:COLOR_GRAYTEXT));
+        const auto colors=UiPalette(UiSkin::Titanium);
+        const int id=GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+        const bool muted=id==Status || id==PageInfo || id==Feedback || id==Empty;
+        const COLORREF ink=!IsWindowEnabled(reinterpret_cast<HWND>(lp))?GetSysColor(COLOR_GRAYTEXT):
+            (muted && !colors.high_contrast ? colors.secondary : colors.text);
+        SetTextColor(dc,ink);
         SetBkColor(dc,GetSysColor(COLOR_WINDOW));return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));}
       case WM_NEXTDLGCTL:{auto next=lp?reinterpret_cast<HWND>(wp):GetNextDlgTabItem(hwnd,GetFocus(),wp!=0);if(next)SetFocus(next);return 0;}
       case WM_CLOSE:self->Close();return 0;

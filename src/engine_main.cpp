@@ -25,6 +25,7 @@
 #include "pipe_io.hpp"
 #include "ipc_security.hpp"
 #include "pinyin_handover.hpp"
+#include "utf8.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -72,7 +73,14 @@ constexpr UINT_PTR kInsertTimer = 1;
 constexpr UINT_PTR kAnchorTimer = 2;
 constexpr UINT_PTR kModelIdleTimer = 3;
 using ClientId = std::uintptr_t;
-struct ClientConnection { ClientId id; HANDLE pipe; std::shared_ptr<IpcPeer> peer; HWND window = nullptr; };
+struct ClientConnection {
+  ClientId id;
+  HANDLE pipe;
+  std::shared_ptr<IpcPeer> peer;
+  HWND window = nullptr;
+  HANDLE write_event = nullptr;
+  std::vector<std::string> outgoing;
+};
 struct ClientWorker { std::thread thread; std::shared_ptr<std::atomic<bool>> finished; };
 constexpr UINT kTrayMessage = WM_APP + 4;
 constexpr UINT kQuitCommand = 1;
@@ -114,22 +122,6 @@ bool PinyinWaitingForRestart() {
 #endif
 }
 
-std::wstring Utf8ToWide(const std::string& utf8) {
-  if (utf8.empty()) return L"";
-  const int count = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-  std::wstring wide(count > 0 ? count : 0, L'\0');
-  if (count > 0) MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), count);
-  return wide;
-}
-
-std::string WideToUtf8(const std::wstring& wide) {
-  if (wide.empty()) return "";
-  const int count = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-  std::string utf8(count > 0 ? count : 0, '\0');
-  if (count > 0) WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), count, nullptr, nullptr);
-  return utf8;
-}
-
 bool IsFloatFormat(const WAVEFORMATEX* format) {
   if (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
   if (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
@@ -155,6 +147,12 @@ std::vector<std::int16_t> ToMono16(const BYTE* data, UINT32 frames, const WAVEFO
         std::int16_t sample = 0;
         std::memcpy(&sample, data + index * sizeof(std::int16_t), sizeof(std::int16_t));
         sum += static_cast<double>(sample) / 32768.0;
+      } else if (format->wBitsPerSample == 24) {
+        const std::size_t byte_offset = index * 3;
+        const std::int32_t sample = static_cast<std::int32_t>(data[byte_offset]) |
+            (static_cast<std::int32_t>(data[byte_offset + 1]) << 8) |
+            (static_cast<std::int32_t>(static_cast<std::int8_t>(data[byte_offset + 2])) << 16);
+        sum += static_cast<double>(sample) / 8388608.0;
       } else if (format->wBitsPerSample == 32) {
         std::int32_t sample = 0;
         std::memcpy(&sample, data + index * sizeof(std::int32_t), sizeof(std::int32_t));
@@ -195,12 +193,23 @@ std::string ResourceDir(const wchar_t* relative, const wchar_t* marker) {
 }
 
 std::string DictDir() { return ResourceDir(L"third_party\\cppjieba\\dict", L"jieba.dict.utf8"); }
-std::string ModelDir() { return ResourceDir(L"models", L"streaming-bilingual\\encoder-epoch-99-avg-1.int8.onnx"); }
+std::string ModelDir() {
+  const auto packaged = ResourceDir(L"models", L"streaming-bilingual\\encoder-epoch-99-avg-1.int8.onnx");
+  if (!packaged.empty()) return packaged;
+  const auto shared = VoiceUserDataDirectory();
+  if (!shared.empty()) {
+    const auto dir = shared + L"\\models";
+    const auto marker = dir + L"\\streaming-bilingual\\encoder-epoch-99-avg-1.int8.onnx";
+    const DWORD attr = GetFileAttributesW(marker.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return WideToUtf8(dir);
+  }
+  return "";
+}
 
 int CheckInstallation(bool chinese_only=false) {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
   const auto dict = DictDir();
-  for (const char* file : {"jieba.dict.utf8", "hmm_model.utf8", "user.dict.utf8", "idf.utf8", "stop_words.utf8", "pinyin.txt"}) {
+  for (const char* file : {"jieba.dict.utf8", "hmm_model.utf8", "user.dict.utf8", "pinyin.txt"}) {
     if (dict.empty() || GetFileAttributesW(Utf8ToWide(dict + "/" + file).c_str()) == INVALID_FILE_ATTRIBUTES) {
       std::fprintf(stderr, "Missing dictionary: %s\n", file);
       return 2;
@@ -343,8 +352,11 @@ class Engine {
   bool AcceptCaptureAudio(const std::int16_t* samples,std::size_t count,int generation,
                           CaptureHealth& health,RecordingBudget& budget,CaptureBuffer& buffer,bool tail=false);
   void PipeMain();
-  void ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer);
+  void ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer, HANDLE write_event);
   void ReapClients();
+  void PostBox(UINT message, WPARAM wp = 0, LPARAM lp = 0) const {
+    if (HWND target = box_.hwnd()) PostMessageW(target, message, wp, lp);
+  }
   void LoseInsertConfirmation();
   void LexiconWarning(const char* diagnostic);
   void AddTray();
@@ -396,7 +408,7 @@ class Engine {
   SpeechModel notice_model_=SpeechModel::Qwen3;
   std::atomic<bool> prepare_cancel_{false},download_cancel_{false};
   std::string prepared_error_;
-  std::wstring download_result_,model_notice_;
+  std::wstring download_result_,model_notice_,inference_download_dir_;
   ULONGLONG prepare_started_=0,model_last_used_=0,final_started_=0,last_load_ms_=0,last_final_ms_=0;
 #ifdef VOICEIME_TESTING
   int prepare_attempts_=0;
@@ -419,6 +431,7 @@ class Engine {
   std::uint64_t insert_id_ = 0, next_insert_id_ = 0;
   ClientId insert_client_ = 0;
   ClientId commit_client_ = 0;
+  ClientId stop_client_ = 0;
   bool insert_uncertain_ = false;
   std::uint64_t utterance_generation_ = 0;
   ClientId start_client_ = 0;
@@ -437,9 +450,7 @@ class Engine {
   std::vector<ClientConnection> clients_;
   std::vector<ClientWorker> client_threads_;
   mutable std::mutex write_mu_;
-  HANDLE write_event_ = nullptr;
   HANDLE stop_event_ = nullptr;
-  std::vector<std::pair<ClientId, std::string>> outgoing_;
   std::mutex inbox_mu_;
   std::deque<std::pair<ClientId, Message>> inbox_;
   bool tray_added_ = false;
@@ -526,11 +537,16 @@ int Engine::Run(bool fake) {
 #endif
 
   if (!box_.Create(GetModuleHandleW(nullptr), &Engine::Hook, this)) return 1;
+  box_.SetActionHandler([](void* user, int action) {
+    auto* engine = static_cast<Engine*>(user);
+    const UINT cmd = action == ConfirmBox::ActionEdit ? kEditCommand :
+                     action == ConfirmBox::ActionCopy ? kCopyCommand : kRestoreCommand;
+    if (HWND h = engine->box_.hwnd()) SendMessageW(h, WM_COMMAND, cmd, 0);
+  }, this);
   SetTimer(box_.hwnd(),kModelIdleTimer,10000,nullptr);
 #ifndef VOICEIME_TESTING
   AddTray();
 #endif
-  write_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   pipe_thread_ = std::thread([this] { PipeMain(); });
 
@@ -547,11 +563,13 @@ int Engine::Run(bool fake) {
   CloseRecord();
   stop_pipe_ = true;
   if (stop_event_ != nullptr) SetEvent(stop_event_);
-  if (write_event_ != nullptr) SetEvent(write_event_);
   {
     std::lock_guard<std::mutex> lock(write_mu_);
     if (listen_pipe_ != INVALID_HANDLE_VALUE) CancelIoEx(listen_pipe_, nullptr);
-    for (const auto& client : clients_) CancelIoEx(client.pipe, nullptr);
+    for (const auto& client : clients_) {
+      if (client.write_event != nullptr) SetEvent(client.write_event);
+      CancelIoEx(client.pipe, nullptr);
+    }
   }
   preferences_window_.Close();
   DiscardCapture();
@@ -561,10 +579,6 @@ int Engine::Run(bool fake) {
   if (pipe_thread_.joinable()) pipe_thread_.join();
   for (auto& client : client_threads_) {
     if (client.thread.joinable()) client.thread.join();
-  }
-  if (write_event_ != nullptr) {
-    CloseHandle(write_event_);
-    write_event_ = nullptr;
   }
   if (stop_event_ != nullptr) {
     CloseHandle(stop_event_);
@@ -642,6 +656,8 @@ void Engine::UpdateBox() {
       L"已停录 · 等待语音模型":L"正在收音 · 模型准备中";
   box_.SetActivity(std::move(activity));
   box_.SetRecordingProgress(static_cast<int>(recorded_samples_/kRecordingSampleRate));
+  box_.SetAudioLevel(input_level_.load());
+  box_.SetCanRestore(!original_text_.empty() && original_text_ != session_.box_text());
   const bool has_preview = session_.phase() == Phase::Pending && !session_.box_text().empty();
   auto text=mic_error_.empty() || has_preview ? session_.box_text() : mic_error_;
   if(text.empty() && session_.phase()==Phase::Listening && !capture_ready_)text="…";
@@ -659,23 +675,27 @@ void Engine::UpdateBox() {
 }
 
 bool Engine::WriteClient(const Message& message, ClientId target) {
-  std::lock_guard<std::mutex> lock(write_mu_);
-  if (write_event_ == nullptr || std::none_of(clients_.begin(), clients_.end(),
-      [target](const auto& client) { return client.id == target && client.window; })) return false;
   auto bytes = Encode(message);
   if (bytes.empty()) return false;
-  outgoing_.emplace_back(target, std::move(bytes));
-  SetEvent(write_event_);
-  return true;
+  std::lock_guard<std::mutex> lock(write_mu_);
+  for (auto& client : clients_) {
+    if (client.id != target || !client.window || !client.write_event) continue;
+    client.outgoing.push_back(std::move(bytes));
+    SetEvent(client.write_event);
+    return true;
+  }
+  return false;
 }
 
 void Engine::Broadcast(const Message& message) {
-  std::lock_guard<std::mutex> lock(write_mu_);
-  if (write_event_ == nullptr) return;
   const std::string bytes = Encode(message);
   if (bytes.empty()) return;
-  for (const auto& client : clients_) if (client.window) outgoing_.emplace_back(client.id, bytes);
-  if (!clients_.empty()) SetEvent(write_event_);
+  std::lock_guard<std::mutex> lock(write_mu_);
+  for (auto& client : clients_) {
+    if (!client.window || !client.write_event) continue;
+    client.outgoing.push_back(bytes);
+    SetEvent(client.write_event);
+  }
 }
 
 Message Engine::StateMessage() {
@@ -790,7 +810,7 @@ void Engine::StartFinalizer() {
     capture_ready_=false;input_level_=0;
     try { if(recognizer_ && (!buffer || !buffer->discarded())) final_result_=recognizer_->Finalize(!incomplete_capture_); }
     catch(...) { final_error_="转写失败"; }
-    PostMessageW(box_.hwnd(),kFinalMessage,static_cast<WPARAM>(generation),0);
+    PostBox(kFinalMessage,static_cast<WPARAM>(generation),0);
   });
 }
 
@@ -814,13 +834,29 @@ void Engine::PublishFinal(const std::string& final_text) {
   draft_only_=warning==kDraftOnlyWarning;
   if(final_text.empty()) mic_error_="未识别到语音";
   else if(draft_only_ || HasUnknownSpeech(final_text)) mic_error_="待编辑";
-  if(session_.phase()!=Phase::Idle) RequestCaret(); UpdateBox(); PublishPhase();
+  if(!practice_ && preferences_.direct_commit && mic_error_.empty() && warning.empty() &&
+     !incomplete_capture_ && session_.phase()==Phase::Pending && !final_text.empty()) {
+    const ClientId target = stop_client_ ? stop_client_ : start_client_;
+    if(target != 0 && ForegroundClientAllowed(target)) {
+      commit_client_ = target;
+      session_.Enter();
+      PublishCommit();
+      if(session_.phase() == Phase::Committing) {
+        UpdateBox();
+        PublishPhase();
+        return;
+      }
+    }
+  }
+  if(session_.phase()!=Phase::Idle) RequestCaret();
+  UpdateBox();
+  PublishPhase();
 }
 
 void Engine::StartRecording(ClientId origin) {
   review_draft_.clear(); review_recognized_.clear();review_preview_.clear();
   review_preview_epoch_=0; review_short_retry_=false;
-  draft_only_=false; original_text_.clear();
+  draft_only_=false; original_text_.clear(); stop_client_=0;
   StopCapture();
   const bool need_model=preparing_ || deferred_models_ || !recognizer_ || !recognizer_->Healthy() ||
       !SameModelRuntime(active_models_,models_);
@@ -872,7 +908,7 @@ void Engine::StartBufferedDecode() {
     while(buffer->Read(block)) {
       if(!FeedDecoder(block.data(),block.size(),generation)) {buffer->Discard();return;}
     }
-    if(!buffer->discarded()) PostMessageW(box_.hwnd(),kPartialMessage,generation,1);
+    if(!buffer->discarded()) PostBox(kPartialMessage,generation,1);
   });
   if(session_.phase()==Phase::Finalizing) StartFinalizer();
 }
@@ -944,11 +980,15 @@ void Engine::ShowMenu(HWND hwnd, POINT point, bool from_tray) {
   if(!lexicon_warning_.empty()) AppendMenuW(menu,MF_STRING|MF_GRAYED,0,Utf8ToWide(lexicon_warning_).c_str());
   AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
   AppendMenuW(menu,MF_STRING,kQuitCommand,L"退出轻音输入法");
+  const HWND prior_foreground = from_tray ? nullptr : GetForegroundWindow();
   SetForegroundWindow(hwnd);
   const auto selected=TrackPopupMenu(menu,TPM_RIGHTBUTTON|TPM_RETURNCMD|TPM_NONOTIFY,point.x,point.y,0,hwnd,nullptr);
   DestroyMenu(menu);
   if(selected) SendMessageW(hwnd,WM_COMMAND,selected,0);
-  else if(from_tray && tray_added_) {
+  if(!from_tray && (selected==0 || selected==kCopyCommand || selected==kRestoreCommand) &&
+     prior_foreground && prior_foreground!=hwnd && IsWindow(prior_foreground)) {
+    SetForegroundWindow(prior_foreground);
+  } else if(!selected && from_tray && tray_added_) {
     NOTIFYICONDATAW icon{}; icon.cbSize=sizeof(icon); icon.hWnd=hwnd; icon.uID=1;
     Shell_NotifyIconW(NIM_SETFOCUS,&icon);
   }
@@ -990,12 +1030,7 @@ void Engine::OpenPreferences(int page) {
   PreferencesActions actions;
   actions.save=[this](const InputPreferences& next) {
     if(!SaveInputPreferences(preferences_path_,next)) return false;
-    const bool model_changed=preferences_.chinese_only!=next.chinese_only;
     preferences_=next;
-    if(model_changed) {
-      auto choice=models_;choice.model=next.chinese_only?SpeechModel::ChineseLegacy:SpeechModel::Qwen3;
-      BeginPrepare(&choice,true);
-    }
     return true;
   };
   actions.skin=[this](UiSkin skin) {
@@ -1008,7 +1043,10 @@ void Engine::OpenPreferences(int page) {
   };
   actions.hotkey=[this]{BeginRecordHotkey();};
   actions.hotkey_label=[this]{return HotkeyLabel(settings_.hotkey);};
-  actions.retry_models=[this]{if(!ResumeInferenceDownload(true))BeginPrepare();};
+  actions.retry_models=[this]{
+    if(session_.phase()!=Phase::Idle || capture_thread_.joinable() || finalize_thread_.joinable()) return;
+    if(!ResumeInferenceDownload(true))BeginPrepare();
+  };
   actions.models=[this]{return models_;};
   actions.preload_on_activate=preload_on_activate_;
   actions.save_preload_on_activate=[this](bool enabled) {
@@ -1021,6 +1059,16 @@ void Engine::OpenPreferences(int page) {
     next.idle_minutes=enabled?ModelSettings::kDefaultIdleMinutes:0;
     if(!SaveModelSettings(model_settings_path_,next))return false;
     models_.idle_minutes=next.idle_minutes;
+    return true;
+  };
+  actions.save_smart_correction=[this](bool enabled) {
+    auto next=models_;
+    next.smart_correction=enabled;
+    if(!SaveModelSettings(model_settings_path_,next))return false;
+    models_.smart_correction=next.smart_correction;
+    if(session_.phase()==Phase::Idle && !preparing_ && !capture_thread_.joinable() && !finalize_thread_.joinable()) {
+      recognizer_.reset();
+    }
     return true;
   };
   actions.model_status=[this](SpeechModel model){return ModelStatus(model);};
@@ -1111,7 +1159,7 @@ void Engine::IncludeWaitingSpeechNames(ModelSettings& settings) {
 }
 std::wstring Engine::RestoreBackup(const std::wstring& folder) {
     if(!lexicon_)return L"个人词库不可用，暂时无法恢复。";
-    if(session_.phase()!=Phase::Idle || preparing_)return L"请先确认或取消当前语音，再恢复备份。";
+    if(session_.phase()!=Phase::Idle || preparing_ || downloading_ || finalize_thread_.joinable())return L"请先确认或取消当前语音，再恢复备份。";
     try {
       // Old preferences contain chinese_only. Pin the current model before
       // restoring those bytes so a restart cannot re-import a legacy choice.
@@ -1226,7 +1274,7 @@ ModelActionResult Engine::UseModel(const ModelSettings& choice,bool allow_downlo
 std::wstring Engine::ModelStatus(SpeechModel model) const {
   if(deferred_models_ && deferred_models_->model==model)return L"已选择 · 下一次录音前验证并切换。";
   if(downloading_ && downloading_models_.model==model)
-    return L"下载中\r\n"+ModelDownloadStatus(inference_download_?ExecutableDirectory():data_path_);
+    return L"下载中\r\n"+ModelDownloadStatus(inference_download_?inference_download_dir_:data_path_);
   if(preparing_ && loading_models_.model==model)return preloading_?L"正在后台预加载语音模型。":L"正在验证模型，请稍候。原有方案保留。";
   const std::wstring notice=model==notice_model_ && !model_notice_.empty()?L"\r\n"+model_notice_:L"";
   if(model==models_.model) {
@@ -1242,8 +1290,15 @@ std::wstring Engine::ModelStatus(SpeechModel model) const {
 }
 bool Engine::ResumeInferenceDownload(bool explicit_retry) {
   if(fake_ || downloading_ || (!explicit_retry && inference_attempted_))return false;
-  const auto marker=ExecutableDirectory()+L"\\.downloads\\inference-retry.pending";
-  if(GetFileAttributesW(marker.c_str())==INVALID_FILE_ATTRIBUTES)return false;
+  const auto shared_marker=data_path_+L"\\.downloads\\inference-retry.pending";
+  const auto local_marker=ExecutableDirectory()+L"\\.downloads\\inference-retry.pending";
+  if(GetFileAttributesW(shared_marker.c_str())!=INVALID_FILE_ATTRIBUTES) {
+    inference_download_dir_=data_path_;
+  } else if(GetFileAttributesW(local_marker.c_str())!=INVALID_FILE_ATTRIBUTES) {
+    inference_download_dir_=ExecutableDirectory();
+  } else {
+    return false;
+  }
   inference_attempted_=true;
   DownloadChoice(models_,true);
   return true;
@@ -1255,14 +1310,14 @@ std::wstring Engine::DownloadChoice(const ModelSettings& settings,bool inference
   inference_download_=inference_only;
   if(!inference_only)deferred_models_.reset();
   download_result_.clear();download_ok_=false;
-  auto program=ExecutableDirectory();const auto data=inference_only?program:data_path_;const auto model=settings.model;
+  auto program=ExecutableDirectory();const auto data=inference_only?(inference_download_dir_.empty()?data_path_:inference_download_dir_):data_path_;const auto model=settings.model;
 #ifdef VOICEIME_TESTING
   const auto fixture=TestEnvironment(L"VOICEIME_TEST_DOWNLOAD_PROGRAM");if(!fixture.empty())program=fixture;
 #endif
   download_thread_=std::thread([this,program,data,model,inference_only]{
     try {download_ok_=DownloadModel(program,data,model,download_cancel_,download_result_,inference_only);}
     catch(...) {download_result_=L"下载未能完成，请重试。";}
-    PostMessageW(box_.hwnd(),kDownloadedMessage,0,0);
+    PostBox(kDownloadedMessage,0,0);
   });
   return L"下载已开始。已有模型仍可使用。";
 }
@@ -1303,13 +1358,13 @@ void Engine::BeginPrepare(const ModelSettings* requested,bool activate,bool for_
     }
     if(fixture==L"model-slow" || fixture==L"model-fail-once") Sleep(500);
     if(fixture==L"model-fail-once" && prepare_attempts_==1) {
-      prepared_.reset(); PostMessageW(box_.hwnd(),kPreparedMessage,0,0); return;
+      prepared_.reset(); PostBox(kPreparedMessage,0,0); return;
     }
 #endif
     try { prepared_=use_fake?std::make_unique<FakeRecognizer>():
       MakeWorkerRecognizer(ModelRoot(loading_models_),loading_models_,&prepared_error_,L"",120000,&prepare_cancel_,startup); }
     catch(...) { prepared_.reset(); }
-    PostMessageW(box_.hwnd(),kPreparedMessage,0,0);
+    PostBox(kPreparedMessage,0,0);
   });
 }
 void Engine::ReleaseIdleModel(ULONGLONG now) {
@@ -1431,6 +1486,7 @@ void Engine::OnPipe(ClientId sender, const Message& message, bool resumed) {
     if (!mic_error_.empty()) return;
     if (session_.phase() == Phase::Committing || session_.phase() == Phase::Finalizing) return;
     if (session_.can_finalize()) {
+      stop_client_ = sender;
       session_.Enter();
       BeginFinalize();
       UpdateBox();
@@ -1454,6 +1510,7 @@ void Engine::OnPipe(ClientId sender, const Message& message, bool resumed) {
   // before examining model selection, so a stop hotkey cannot unload a model
   // still owned by the capture/finalization thread.
   if(session_.can_finalize()) {
+    stop_client_ = sender;
     session_.Hotkey(); BeginFinalize(); UpdateBox(); return;
   }
   if(session_.phase()==Phase::Finalizing || session_.phase()==Phase::Committing) return;
@@ -1534,10 +1591,10 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
     std::lock_guard<std::mutex> lock(write_mu_);
     for (auto& client : clients_) {
       if (client.id != id || client.window) continue;
-      outgoing_.emplace_back(id, Encode(ready));
-      outgoing_.emplace_back(id, Encode(phase));
+      client.outgoing.push_back(Encode(ready));
+      client.outgoing.push_back(Encode(phase));
       client.window = reinterpret_cast<HWND>(lparam);
-      SetEvent(write_event_);
+      if (client.write_event) SetEvent(client.write_event);
       break;
     }
     return 0;
@@ -1549,14 +1606,19 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
     preloading_=false;
     last_load_ms_=GetTickCount64()-prepare_started_;
     if(prepare_cancel_) {prepared_.reset();prepared_error_="模型准备已取消，原方案保留。";}
-    // Model preparation can finish after the idle preference has changed.
+    // Model preparation can finish after the idle or smart_correction preference has changed.
+    const bool wanted_polish = models_.smart_correction;
     loading_models_.idle_minutes=models_.idle_minutes;
-    if(prepared_ && activating_model_ && !SaveModelSettings(model_settings_path_,loading_models_)) {
+    auto to_save = loading_models_;
+    to_save.smart_correction = wanted_polish;
+    if(prepared_ && activating_model_ && !SaveModelSettings(model_settings_path_,to_save)) {
       prepared_.reset();prepared_error_="模型已验证，但设置保存失败。原方案保留，请检查数据目录后重试。";
     }
     if(prepared_) {
       recognizer_=std::move(prepared_);
-      active_models_=loading_models_;models_=loading_models_;model_last_used_=GetTickCount64();
+      active_models_=loading_models_;
+      models_=to_save;
+      model_last_used_=GetTickCount64();
       if(recognizer_->FinalReady())
         model_notice_=quiet_preload?L"语音模型已预加载。":L"模型已验证并启用。";
       else model_notice_.clear();
@@ -1683,7 +1745,9 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
   if (message == WM_COMMAND) {
     const UINT id = LOWORD(wparam);
     if (id == kQuitCommand) {
-      DestroyWindow(hwnd);
+      box_.Hide();
+      RemoveTray();
+      PostQuitMessage(0);
       return 0;
     }
     if (id == kRecordCommand) {
@@ -1713,11 +1777,16 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
     }
     if(id==kSettingsCommand || id==kTermsCommand || id==kGuideCommand) { OpenPreferences(id==kTermsCommand?1:id==kGuideCommand?3:0); return 0; }
     if(id==kEditCommand) { EditPreview(); return 0; }
-    if(id==kCopyCommand) { CopyUserText(hwnd,Utf8ToWide(session_.box_text())); return 0; }
+    if(id==kCopyCommand) {
+      const bool copied=CopyUserText(hwnd,Utf8ToWide(session_.box_text()));
+      box_.ShowNotice(copied?L"已复制预览":L"复制失败，请重试");
+      return 0;
+    }
     if(id==kRestoreCommand && session_.phase()==Phase::Pending && !original_text_.empty()) {
       review_preview_=original_text_;
       session_.RestorePending(original_text_);
       mic_error_=draft_only_ || HasUnknownSpeech(original_text_)?"待编辑":"";
+      box_.ShowNotice(L"已恢复识别原文");
       UpdateBox(); PublishPhase(); return 0;
     }
 
@@ -1730,7 +1799,7 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
   return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
-void Engine::ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer) {
+void Engine::ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer, HANDLE client_write) {
   bool authenticated = false;
   bool include_raw = false;
   std::unique_ptr<RimeSession> pinyin;
@@ -1744,18 +1813,16 @@ void Engine::ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer)
   const auto module = ExecutableDirectory() + L"\\voiceime_tsf.dll";
 #endif
   std::string buffer;
-  auto take_outgoing = [this, id] {
+  auto take_outgoing = [this, id, client_write] {
     std::vector<std::string> mine;
     std::lock_guard<std::mutex> lock(write_mu_);
-    for (auto it = outgoing_.begin(); it != outgoing_.end();) {
-      if (it->first == id) {
-        mine.push_back(std::move(it->second));
-        it = outgoing_.erase(it);
-      } else {
-        ++it;
+    for (auto& client : clients_) {
+      if (client.id == id) {
+        mine.swap(client.outgoing);
+        break;
       }
     }
-    if (outgoing_.empty() && write_event_ != nullptr) ResetEvent(write_event_);
+    ResetEvent(client_write);
     return mine;
   };
   auto deliver = [&](std::string& pending) {
@@ -1786,7 +1853,7 @@ void Engine::ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer)
           if (!WritePipeBytes(pipe, Encode({MsgType::PinyinView, EncodePinyinView(pinyin->view(), include_raw)}), stop_event_)) return false;
           continue;
         }
-        PostMessageW(box_.hwnd(), kAnnounceMessage, id, reinterpret_cast<LPARAM>(window));
+        PostBox(kAnnounceMessage, id, reinterpret_cast<LPARAM>(window));
         continue;
       }
       if (pinyin) {
@@ -1797,7 +1864,7 @@ void Engine::ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer)
               std::lock_guard<std::mutex> lock(inbox_mu_);
               inbox_.emplace_back(id, std::move(decoded));
             }
-            PostMessageW(box_.hwnd(), kPipeMessage, 0, 0);
+            PostBox(kPipeMessage, 0, 0);
           }
           continue;
         }
@@ -1819,7 +1886,7 @@ void Engine::ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer)
         std::lock_guard<std::mutex> lock(inbox_mu_);
         inbox_.emplace_back(id, std::move(decoded));
       }
-      PostMessageW(box_.hwnd(), kPipeMessage, 0, 0);
+      PostBox(kPipeMessage, 0, 0);
     }
   };
   while (!stop_pipe_) {
@@ -1833,7 +1900,7 @@ void Engine::ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer)
       if (failed || stop_pipe_) break;
       continue;
     }
-    const auto wake = pinyin ? nullptr : authenticated ? write_event_ : deadline.event();
+    const auto wake = pinyin ? nullptr : authenticated ? client_write : deadline.event();
     const PipeReadResult received = ReadPipeChunk(pipe, wake, stop_event_);
     buffer += received.bytes;
     if (!deliver(buffer)) break;
@@ -1843,13 +1910,11 @@ void Engine::ClientLoop(ClientId id, HANDLE pipe, std::shared_ptr<IpcPeer> peer)
     std::lock_guard<std::mutex> lock(write_mu_);
     clients_.erase(std::remove_if(clients_.begin(), clients_.end(),
         [id](const auto& client) { return client.id == id; }), clients_.end());
-    outgoing_.erase(std::remove_if(outgoing_.begin(), outgoing_.end(),
-        [id](const auto& item) { return item.first == id; }), outgoing_.end());
-    if (outgoing_.empty() && write_event_ != nullptr) ResetEvent(write_event_);
   }
+  CloseHandle(client_write);
   DisconnectNamedPipe(pipe);
   CloseHandle(pipe);
-  PostMessageW(box_.hwnd(), kClientGoneMessage, id, 0);
+  PostBox(kClientGoneMessage, id, 0);
 }
 
 void Engine::ReapClients() {
@@ -1917,14 +1982,15 @@ void Engine::PipeMain() {
     }
     const ClientId id = ++next_client;
     auto peer = PipeClientPeer(pipe);
-    if (!peer) { DisconnectNamedPipe(pipe); CloseHandle(pipe); continue; }
+    HANDLE client_write = peer ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    if (!peer || !client_write) { DisconnectNamedPipe(pipe); CloseHandle(pipe); continue; }
     {
       std::lock_guard<std::mutex> lock(write_mu_);
-      clients_.push_back({id, pipe, peer, nullptr});
+      clients_.push_back({id, pipe, peer, nullptr, client_write, {}});
     }
     auto finished = std::make_shared<std::atomic<bool>>(false);
-    client_threads_.push_back({std::thread([this, id, pipe, finished, peer] {
-      ClientLoop(id, pipe, peer); finished->store(true);
+    client_threads_.push_back({std::thread([this, id, pipe, finished, peer, client_write] {
+      ClientLoop(id, pipe, peer, client_write); finished->store(true);
     }), finished});
   }
 }
@@ -1940,11 +2006,11 @@ bool Engine::AcceptCaptureAudio(const std::int16_t* samples,std::size_t count,in
   health.Push(samples,accepted,GetTickCount64());
   input_level_=health.level();
   recorded_samples_=budget.samples();
-  if(!tail && !capture_ready_.exchange(true)) PostMessageW(box_.hwnd(),kCaptureReadyMessage,generation,0);
+  if(!tail && !capture_ready_.exchange(true)) PostBox(kCaptureReadyMessage,generation,0);
   if(budget.full() || written.full) {
     if(written.full && !budget.full())incomplete_capture_=true;
     stop_capture_=true;
-    PostMessageW(box_.hwnd(),kCaptureLimitMessage,generation,written.full && !budget.full());
+    PostBox(kCaptureLimitMessage,generation,written.full && !budget.full());
     return false;
   }
   return !stop_capture_ || tail;
@@ -1954,7 +2020,7 @@ bool Engine::ResetDecoder(int generation) {
   try {recognizer_->Reset();return true;}
   catch(...) {
     recognizer_->Cancel();
-    PostMessageW(box_.hwnd(),kCaptureErrorMessage,generation,
+    PostBox(kCaptureErrorMessage,generation,
         reinterpret_cast<LPARAM>("模型未能开始识别"));
     return false;
   }
@@ -1964,11 +2030,11 @@ bool Engine::FeedDecoder(const std::int16_t* samples,std::size_t count,int gener
   const bool changed=recognizer_->AcceptAudio(samples,count);
   if(!recognizer_->Healthy()) {
     stop_capture_=true;
-    PostMessageW(box_.hwnd(),kCaptureErrorMessage,generation,
+    PostBox(kCaptureErrorMessage,generation,
         reinterpret_cast<LPARAM>("识别已中断"));
     return false;
   }
-  if(changed && !partial_posted_.exchange(true)) PostMessageW(box_.hwnd(),kPartialMessage,generation,0);
+  if(changed && !partial_posted_.exchange(true)) PostBox(kPartialMessage,generation,0);
   return true;
 }
 
@@ -1979,8 +2045,8 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
 #ifdef VOICEIME_TESTING
   const auto fixture = TestEnvironment(L"VOICEIME_TEST_CAPTURE");
   if (fixture == L"error") {
-    PostMessageW(box_.hwnd(), kDeviceErrorMessage, static_cast<WPARAM>(generation),
-                 reinterpret_cast<LPARAM>("测试：麦克风采集已中断"));
+    PostBox(kDeviceErrorMessage, static_cast<WPARAM>(generation),
+            reinterpret_cast<LPARAM>("测试：麦克风采集已中断"));
     return;
   }
   if(fixture==L"model-cold-pcm") {
@@ -2008,7 +2074,7 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
     if(!AcceptCaptureAudio(fixture_samples.data(),fixture_samples.size(),generation,health,budget,buffer))return;
     if(fixture==L"model-buffer-disconnect") {
       incomplete_capture_=true;
-      PostMessageW(box_.hwnd(),kDeviceErrorMessage,generation,reinterpret_cast<LPARAM>("测试：采样设备已中断"));
+      PostBox(kDeviceErrorMessage,generation,reinterpret_cast<LPARAM>("测试：采样设备已中断"));
       return;
     }
     if (WaitForSingleObject(wake,fixture==L"recording-limit" ? 8 : 20) == WAIT_OBJECT_0) break;
@@ -2022,10 +2088,12 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
   IAudioCaptureClient* capture = nullptr;
   WAVEFORMATEX* format = nullptr;
   bool started = false;
+  bool capture_failed = false;
   auto fail = [&](const char* reason) {
+    capture_failed = true;
     incomplete_capture_=true;
     stop_capture_ = true;
-    PostMessageW(box_.hwnd(), kDeviceErrorMessage, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(reason));
+    PostBox(kDeviceErrorMessage, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(reason));
   };
   if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
                               reinterpret_cast<void**>(&enumerator))) ||
@@ -2051,7 +2119,7 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
   std::unique_ptr<Resampler16k> resampler;
   if (started) {
     if (format->nSamplesPerSec == 0 || format->nSamplesPerSec > 384000 ||
-        (IsFloatFormat(format)?format->wBitsPerSample!=32:(format->wBitsPerSample!=16 && format->wBitsPerSample!=32))) {
+        (IsFloatFormat(format)?format->wBitsPerSample!=32:(format->wBitsPerSample!=16 && format->wBitsPerSample!=24 && format->wBitsPerSample!=32))) {
       fail("麦克风格式不支持");
     } else resampler = std::make_unique<Resampler16k>(format->nSamplesPerSec);
   }
@@ -2088,10 +2156,12 @@ void Engine::CaptureMain(int generation,std::wstring microphone,HANDLE wake,Capt
   }
 
   // Freeze the endpoint before draining samples already delivered by Windows.
-  if(started && SUCCEEDED(client->Stop()) && resampler && finish_capture_) read_packets(true);
-  if (resampler) {
-    const auto tail = resampler->Flush();
-    AcceptCaptureAudio(tail.data(),tail.size(),generation,health,budget,buffer,true);
+  if(started && SUCCEEDED(client->Stop()) && resampler && finish_capture_ && !capture_failed) {
+    read_packets(true);
+    if(!capture_failed) {
+      const auto tail = resampler->Flush();
+      AcceptCaptureAudio(tail.data(),tail.size(),generation,health,budget,buffer,true);
+    }
   }
   if (format != nullptr) CoTaskMemFree(format);
   if (capture != nullptr) capture->Release();

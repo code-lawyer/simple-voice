@@ -24,11 +24,13 @@ class HotkeyDialog {
   HWND close_ = nullptr;
   HFONT font_ = nullptr;
   UINT dpi_ = 96;
+  UINT font_dpi_ = 0;
   Save save_ = nullptr;
   Probe probe_ = nullptr;
   void* owner_ = nullptr;
   Hotkey hotkey_{};
   bool saved_ = false;
+  bool error_status_ = false;
   void Layout();
   void Record(int vk);
   static LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp);

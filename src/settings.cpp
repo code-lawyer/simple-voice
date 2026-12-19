@@ -209,6 +209,8 @@ InputPreferences LoadInputPreferences(const std::wstring& path) {
       if(fields&4) return defaults; fields|=4; result.guide_dismissed=line.back()=='1';
     } else if(line=="chinese=0" || line=="chinese=1") {
       if(fields&32) return defaults; fields|=32; result.chinese_only=line.back()=='1';
+    } else if(line=="direct_commit=0" || line=="direct_commit=1") {
+      if(fields&64) return defaults; fields|=64; result.direct_commit=line.back()=='1';
     } else if(line.rfind("pause=",0)==0) {
       if(fields&8) return defaults; fields|=8;
       const auto number=line.substr(6);
@@ -222,14 +224,17 @@ InputPreferences LoadInputPreferences(const std::wstring& path) {
       result.microphone=Utf8ToWide(device);
     } else return defaults;
   }
-  return fields==31 || fields==63 ? result : defaults;
+  const unsigned base=fields&63u;
+  return base==31 || base==63 ? result : defaults;
 }
 
 bool SaveInputPreferences(const std::wstring& path,const InputPreferences& preferences) {
   const auto device=WideToUtf8(preferences.microphone);
   if(preferences.pause_ms<500 || preferences.pause_ms>2000 || device.size()>2048 ||
       device.find_first_of("\r\n")!=std::string::npos || device.find('\0')!=std::string::npos) return false;
-  return WriteConfig(path,"version=1\nlearning="+std::to_string(preferences.learning?1:0)+
+  std::string body="version=1\nlearning="+std::to_string(preferences.learning?1:0)+
       "\nguide="+std::to_string(preferences.guide_dismissed?1:0)+"\npause="+std::to_string(preferences.pause_ms)+
-      "\nmicrophone="+device+"\nchinese="+std::to_string(preferences.chinese_only?1:0)+"\n");
+      "\nmicrophone="+device+"\nchinese="+std::to_string(preferences.chinese_only?1:0)+"\n";
+  if(preferences.direct_commit) body+="direct_commit=1\n";
+  return WriteConfig(path,body);
 }

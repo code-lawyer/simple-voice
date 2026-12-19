@@ -1,9 +1,13 @@
 #include "preferences_window.hpp"
 #include "preferences_controls.hpp"
+#include "brand_icon.hpp"
+#include "ui_controls.hpp"
 #include "utf8.hpp"
 #include "recognition_text.hpp"
 #include "product.hpp"
 #include <commctrl.h>
+#include <uxtheme.h>
+#include <vssym32.h>
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ctime>
@@ -87,6 +91,7 @@ void PreferencesWindow::ReloadInputs(InputPreferences preferences,UiSkin skin) {
   Set(Query,L""); Set(Term,L""); Set(Code,L"");
   changing_=false;
   SendMessageW(Field(hwnd_,Learning),BM_SETCHECK,preferences.learning?BST_CHECKED:BST_UNCHECKED,0);
+  SendMessageW(Field(hwnd_,DirectCommit),BM_SETCHECK,preferences.direct_commit?BST_CHECKED:BST_UNCHECKED,0);
   SendMessageW(Field(hwnd_,Skin),CB_SETCURSEL,static_cast<int>(skin),0);
   Devices();Search();
   InvalidateRect(Field(hwnd_,SkinPreview),nullptr,FALSE);
@@ -108,7 +113,9 @@ ModelSettings PreferencesWindow::SelectedModel() const {
   // selection must not poison a later activation from this still-open window.
   auto next=actions_.models?actions_.models():ModelSettings{};
   next.model=static_cast<SpeechModel>(std::clamp<int>(static_cast<int>(SendMessageW(Field(hwnd_,ModelChoice),CB_GETCURSEL,0,0)),0,3));
-  next.hotwords=WideToUtf8(Text(ModelHints));return next;
+  next.hotwords=WideToUtf8(Text(ModelHints));
+  next.smart_correction=SendMessageW(Field(hwnd_,ModelPolish),BM_GETCHECK,0,0)==BST_CHECKED;
+  return next;
 }
 void PreferencesWindow::SyncModelHints() {
   if(!actions_.models) return;
@@ -279,6 +286,9 @@ void PreferencesWindow::Command(int id,int notification) {
     return;
   }
   if(id==Skin && notification==CBN_SELCHANGE) {
+    HWND skin_box=Field(hwnd_,Skin);
+    BufferedPaintStopAllAnimations(skin_box);
+    InvalidateRect(skin_box,nullptr,TRUE);
     InvalidateRect(Field(hwnd_,SkinPreview),nullptr,FALSE);
     return;
   }
@@ -311,6 +321,18 @@ void PreferencesWindow::Command(int id,int notification) {
     }
     return;
   }
+  if(id==ModelPolish && notification==BN_CLICKED) {
+    const auto checkbox=Field(hwnd_,ModelPolish);
+    const bool enabled=SendMessageW(checkbox,BM_GETCHECK,0,0)==BST_CHECKED;
+    if(actions_.save_smart_correction && actions_.save_smart_correction(enabled)) {
+      Status(enabled?L"已开启本地智能纠错，将在下次语音会话生效。":L"已关闭本地智能纠错，不再加载 4B 模型。");
+    } else {
+      const auto saved=actions_.models?actions_.models():ModelSettings{};
+      SendMessageW(checkbox,BM_SETCHECK,saved.smart_correction?BST_CHECKED:BST_UNCHECKED,0);
+      Status(L"智能纠错设置保存失败。请检查本地数据目录后重试。");
+    }
+    return;
+  }
   if(id==ModelCancel) {
     pending_model_feedback_.reset();
     if(actions_.cancel_model_operation) actions_.cancel_model_operation();
@@ -319,7 +341,11 @@ void PreferencesWindow::Command(int id,int notification) {
   if(id==ModelUse || id==ModelLocal || id==ModelDefault) {
     SyncModelHints();
     auto next=SelectedModel();
-    if(id==ModelDefault) {next.model=SpeechModel::Qwen3;next.directories[0].clear();next.hotwords.clear();}
+    if(next.hotwords.size()>2048) {
+      Status(L"专名总长度超出限制（最多 2048 字节），请先精简已有专名。");
+      return;
+    }
+    if(id==ModelDefault) {next.model=SpeechModel::Qwen3;next.directories[0].clear();}
     if(id==ModelLocal) {
       const auto folder=ChooseFolder(hwnd_,L"选择此模型完整的本地文件夹");if(folder.empty())return;
       next.directories[static_cast<int>(next.model)]=folder;
@@ -378,8 +404,9 @@ void PreferencesWindow::Command(int id,int notification) {
       const bool present=previous==updated;
       if(!present) {
         const auto hints=Utf8ToWide(updated);
-        if(hints.size()>SendMessageW(Field(hwnd_,ModelHints),EM_GETLIMITTEXT,0,0)) {
-          Status(L"专名列表已满。请先在模型页精简已有专名。"); return;
+        const auto limit=SendMessageW(Field(hwnd_,ModelHints),EM_GETLIMITTEXT,0,0);
+        if(updated.size()>2048 || (limit>0 && hints.size()>static_cast<size_t>(limit))) {
+          Status(L"专名列表已满（最多 2048 字节）。请先在模型页精简已有专名。"); return;
         }
         Set(ModelHints,hints);
       }
@@ -427,6 +454,7 @@ void PreferencesWindow::Command(int id,int notification) {
     } else if(id==SaveOptions) {
       InputPreferences next=preferences_;
       next.learning=SendMessageW(Field(hwnd_,Learning),BM_GETCHECK,0,0)==BST_CHECKED;
+      next.direct_commit=SendMessageW(Field(hwnd_,DirectCommit),BM_GETCHECK,0,0)==BST_CHECKED;
       Devices(true);
       const auto device=SelectedDevice();
       if(device && device->available) next.microphone=device->id;
@@ -444,39 +472,60 @@ void PreferencesWindow::Command(int id,int notification) {
     catch(...) { Status(L"操作未完成，请稍后重试。原有内容会保留。"); }
 }
 PreviewEditor::~PreviewEditor() { Close(); }
-void PreviewEditor::Close() { if(hwnd_) DestroyWindow(hwnd_); hwnd_=nullptr; if(font_) DeleteObject(font_); font_=nullptr; }
+void PreviewEditor::Close() { if(hwnd_) DestroyWindow(hwnd_); hwnd_=nullptr; if(font_) DeleteObject(font_); font_=nullptr; font_dpi_=0; }
 void PreviewEditor::Open(const std::string& current,const std::string& original,std::function<void(std::string)> save,bool insert_uncertain) {
   if(hwnd_) { SetForegroundWindow(hwnd_); return; }
   UiDpiScope scope; original_=original; restored_=false; on_save_=std::move(save);
+  INITCOMMONCONTROLSEX common{sizeof(common),ICC_STANDARD_CLASSES}; InitCommonControlsEx(&common);
   WNDCLASSW klass{}; klass.lpfnWndProc=Proc; klass.hInstance=GetModuleHandleW(nullptr); klass.lpszClassName=L"SimpleVoicePreviewEditor";
+  klass.hIcon=LoadIconW(klass.hInstance,MAKEINTRESOURCEW(IDI_SIMPLE_VOICE));
   klass.hbrBackground=GetSysColorBrush(COLOR_WINDOW); klass.hCursor=LoadCursor(nullptr,IDC_ARROW); RegisterClassW(&klass);
+  POINT cursor{}; GetCursorPos(&cursor);
+  const auto work=UiWorkArea({cursor.x,cursor.y,1,1});
   hwnd_=CreateWindowExW(WS_EX_CONTROLPARENT,klass.lpszClassName,L"编辑语音预览",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,
-    CW_USEDEFAULT,CW_USEDEFAULT,700,440,nullptr,nullptr,klass.hInstance,this);
+    work.x+std::max(0,(work.w-640)/2),work.y+std::max(0,(work.h-400)/2),640,400,nullptr,nullptr,klass.hInstance,this);
   if(!hwnd_) return;
   dpi_=UiDpi(hwnd_);
-  SetWindowPos(hwnd_,nullptr,0,0,UiPx(640,dpi_),UiPx(400,dpi_),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+  const int w=std::min(work.w,UiPx(640,dpi_)), h=std::min(work.h,UiPx(400,dpi_));
+  const auto placed=ClampRect({work.x+(work.w-w)/2,work.y+(work.h-h)/2,w,h},work);
+  SetWindowPos(hwnd_,nullptr,placed.x,placed.y,placed.w,placed.h,SWP_NOZORDER|SWP_NOACTIVATE);
   auto add=[&](const wchar_t* type,const wchar_t* text,int id,DWORD style) { return CreateWindowExW(type==std::wstring(L"EDIT")?WS_EX_CLIENTEDGE:0,type,text,WS_CHILD|WS_VISIBLE|style,0,0,0,0,hwnd_,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),klass.hInstance,nullptr); };
   edit_=add(L"EDIT",Utf8ToWide(current).c_str(),10,WS_TABSTOP|ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN|WS_VSCROLL);
   SendMessageW(edit_,EM_SETLIMITTEXT,16000,0);
-  status_=add(L"STATIC",insert_uncertain?L"写入结果待核实":L"Ctrl + Enter 保存 · Esc 取消",11,0);
+  status_=add(L"STATIC",insert_uncertain?L"写入结果待核实":L"Ctrl + Enter 保存 · Esc 取消",11,SS_CENTERIMAGE);
   restore_=add(L"BUTTON",L"恢复识别原文(&R)",12,WS_TABSTOP);
   copy_=add(L"BUTTON",L"复制(&C)",13,WS_TABSTOP);
   save_=add(L"BUTTON",L"保存预览(&S)",IDOK,WS_TABSTOP|BS_DEFPUSHBUTTON);
+  BOOL cues=FALSE; SystemParametersInfoW(SPI_GETKEYBOARDCUES,0,&cues,0);
+  if(!cues) SendMessageW(hwnd_,WM_CHANGEUISTATE,MAKEWPARAM(UIS_SET,UISF_HIDEACCEL),0);
   Layout(); ShowWindow(hwnd_,SW_SHOWNORMAL); SetForegroundWindow(hwnd_); SetFocus(edit_);
 }
 void PreviewEditor::Layout() {
   if(!edit_) return;
-  if(font_) DeleteObject(font_); font_=UiFont(15,dpi_);
+  if(!font_ || font_dpi_!=dpi_) {
+    HFONT next=UiFont(15,dpi_);
+    HFONT prev=font_;
+    font_=next;
+    font_dpi_=dpi_;
+    for(HWND control:{edit_,status_,restore_,copy_,save_}) SendMessageW(control,WM_SETFONT,reinterpret_cast<WPARAM>(font_),TRUE);
+    if(prev) DeleteObject(prev);
+  }
   RECT rect{}; GetClientRect(hwnd_,&rect); int pad=UiPx(20,dpi_),button=UiPx(34,dpi_),bottom=rect.bottom-pad;
-  for(HWND control:{edit_,status_,restore_,copy_,save_}) SendMessageW(control,WM_SETFONT,reinterpret_cast<WPARAM>(font_),TRUE);
-  MoveWindow(edit_,pad,pad,std::max(1L,rect.right-2*pad),std::max(1L,rect.bottom-UiPx(132,dpi_)),TRUE);
-  MoveWindow(status_,pad,rect.bottom-UiPx(100,dpi_),rect.right-2*pad,UiPx(44,dpi_),TRUE);
-  MoveWindow(restore_,pad,bottom-button,UiPx(170,dpi_),button,TRUE);
-  MoveWindow(copy_,pad+UiPx(182,dpi_),bottom-button,UiPx(86,dpi_),button,TRUE);
-  MoveWindow(save_,rect.right-pad-UiPx(140,dpi_),bottom-button,UiPx(140,dpi_),button,TRUE);
+  SendMessageW(edit_,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(UiPx(10,dpi_),UiPx(10,dpi_)));
+  MoveWindow(edit_,pad,pad,std::max(1L,rect.right-2*pad),std::max(1L,rect.bottom-UiPx(124,dpi_)),TRUE);
+  MoveWindow(status_,pad,rect.bottom-UiPx(94,dpi_),rect.right-2*pad,UiPx(32,dpi_),TRUE);
+  MoveWindow(restore_,pad,bottom-button,UiPx(150,dpi_),button,TRUE);
+  MoveWindow(copy_,pad+UiPx(160,dpi_),bottom-button,UiPx(80,dpi_),button,TRUE);
+  MoveWindow(save_,rect.right-pad-UiPx(126,dpi_),bottom-button,UiPx(126,dpi_),button,TRUE);
 }
 bool PreviewEditor::Translate(MSG* message) {
   if(!hwnd_ || (message->hwnd!=hwnd_ && !IsChild(hwnd_,message->hwnd))) return false;
+  if(message->message==WM_SYSCHAR || (message->message==WM_SYSKEYDOWN && message->wParam==VK_MENU))
+    SendMessageW(hwnd_,WM_CHANGEUISTATE,MAKEWPARAM(UIS_CLEAR,UISF_HIDEACCEL),0);
+  else if(message->message==WM_LBUTTONDOWN) {
+    BOOL cues=FALSE; SystemParametersInfoW(SPI_GETKEYBOARDCUES,0,&cues,0);
+    if(!cues) SendMessageW(hwnd_,WM_CHANGEUISTATE,MAKEWPARAM(UIS_SET,UISF_HIDEACCEL),0);
+  }
   if(message->message==WM_KEYDOWN && message->wParam==VK_ESCAPE) { Close(); return true; }
   if(message->message==WM_KEYDOWN && message->wParam==VK_RETURN && (GetKeyState(VK_CONTROL)&0x8000)) { SendMessageW(hwnd_,WM_COMMAND,IDOK,0); return true; }
   return IsDialogMessageW(hwnd_,message)!=FALSE;
@@ -485,6 +534,55 @@ LRESULT CALLBACK PreviewEditor::Proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp)
   auto* self=reinterpret_cast<PreviewEditor*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
   if(message==WM_NCCREATE) { self=static_cast<PreviewEditor*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams); self->hwnd_=hwnd; SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self)); }
   if(self) {
+    if(message==WM_CTLCOLORSTATIC) {
+      const auto colors=UiPalette(UiSkin::Titanium);
+      auto dc=reinterpret_cast<HDC>(wp);
+      SetTextColor(dc,colors.secondary);
+      SetBkColor(dc,GetSysColor(COLOR_WINDOW));
+      return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+    }
+    if(message==WM_NOTIFY && reinterpret_cast<NMHDR*>(lp)->code==NM_CUSTOMDRAW) {
+      const auto& item=*reinterpret_cast<NMCUSTOMDRAW*>(lp);
+      if(item.dwDrawStage!=CDDS_PREPAINT) return CDRF_DODEFAULT;
+      const auto colors=UiPalette(UiSkin::Titanium);
+      BOOL always=FALSE; SystemParametersInfoW(SPI_GETKEYBOARDCUES,0,&always,0);
+      const bool show_keys=always || !(SendMessageW(hwnd,WM_QUERYUISTATE,0,0)&UISF_HIDEACCEL);
+      const int id=static_cast<int>(item.hdr.idFrom);
+      const bool primary=id==IDOK && !colors.high_contrast && IsWindowEnabled(item.hdr.hwndFrom);
+      const bool secondary=!colors.high_contrast && (id==12 || id==13 || id==IDOK);
+      if(!primary && !secondary && show_keys) return CDRF_DODEFAULT;
+      HDC dc=item.hdc; const int saved=SaveDC(dc);
+      const COLORREF win_bg=GetSysColor(COLOR_WINDOW);
+      const auto state=SendMessageW(item.hdr.hwndFrom,WM_QUERYUISTATE,0,0);
+      const bool focused=GetFocus()==item.hdr.hwndFrom && !(state&UISF_HIDEFOCUS);
+      const bool pressed=(item.uItemState&CDIS_SELECTED)!=0, hot=(item.uItemState&CDIS_HOT)!=0;
+      const auto caption=WindowText(item.hdr.hwndFrom);
+      if(primary) {
+        UiDrawPrimaryButton(dc,item.rc,self->font_,self->dpi_,colors,caption,hot,pressed,focused,show_keys,win_bg);
+      } else if(!colors.high_contrast) {
+        UiDrawSecondaryButton(dc,item.rc,self->font_,self->dpi_,colors,caption,IsWindowEnabled(item.hdr.hwndFrom)!=FALSE,
+                              hot,pressed,focused,show_keys,win_bg);
+      } else {
+        UiFill(dc,item.rc,win_bg);
+        HTHEME theme=OpenThemeData(item.hdr.hwndFrom,L"Button");
+        const int part_state=!IsWindowEnabled(item.hdr.hwndFrom)?PBS_DISABLED:pressed?PBS_PRESSED:hot?PBS_HOT:PBS_NORMAL;
+        if(!theme || FAILED(DrawThemeBackground(theme,dc,BP_PUSHBUTTON,part_state,&item.rc,nullptr)))
+          DrawFrameControl(dc,const_cast<RECT*>(&item.rc),DFC_BUTTON,DFCS_BUTTONPUSH|(pressed?DFCS_PUSHED:0));
+        if(theme) CloseThemeData(theme);
+        SetBkMode(dc,TRANSPARENT); SetTextColor(dc,GetSysColor(COLOR_BTNTEXT)); SelectObject(dc,self->font_);
+        RECT text=item.rc;
+        const auto display=UiDisplayCaption(caption,show_keys);
+        DrawTextW(dc,display.c_str(),-1,&text,DT_SINGLELINE|DT_CENTER|DT_VCENTER|(show_keys?0:DT_HIDEPREFIX));
+        if(focused) { InflateRect(&text,-UiPx(4,self->dpi_),-UiPx(4,self->dpi_)); DrawFocusRect(dc,&text); }
+      }
+      RestoreDC(dc,saved);
+      return CDRF_SKIPDEFAULT;
+    }
+    if(message==WM_UPDATEUISTATE) {
+      const auto result=DefWindowProcW(hwnd,message,wp,lp);
+      if(HIWORD(wp)&UISF_HIDEACCEL) RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+      return result;
+    }
     if(message==WM_NEXTDLGCTL) {
       // Multiline EDIT forwards Tab here. DefWindowProc is not a dialog proc.
       const HWND next=lp?reinterpret_cast<HWND>(wp):GetNextDlgTabItem(hwnd,GetFocus(),wp!=0);

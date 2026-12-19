@@ -7,7 +7,7 @@ if ($manifest.product -ne 'Simple Voice' -or $manifest.platform -ne 'windows-x64
 $seen = @{}
 $checked = @{}
 $binaries = @('voiceime_engine.exe','voiceime_model_worker.exe','voiceime_inference.exe','voiceime_tsf.dll','voiceime_register.exe')
-$uninstallFiles = @('voiceime_register.exe','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','tools/setup.ps1','tools/verify_package.ps1')
+$uninstallFiles = @('voiceime_register.exe','tools/setup.ps1','tools/verify_package.ps1')
 foreach ($entry in $manifest.files) {
   if ([IO.Path]::IsPathRooted($entry.path) -or $entry.path.Contains(':')) { throw 'Invalid manifest path.' }
   $file = [IO.Path]::GetFullPath((Join-Path $Root $entry.path))
@@ -26,6 +26,12 @@ $required = if ($ForUninstall) { $uninstallFiles } else {
 }
 foreach ($name in $required) {
   if (-not $checked.ContainsKey($name)) { throw "Required package file missing from manifest: $name" }
+}
+$runtimeDlls = @('sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_providers_shared.dll')
+foreach ($dll in Get-ChildItem -LiteralPath $Root -Filter '*.dll' -File -ErrorAction SilentlyContinue) {
+  if (-not $seen.ContainsKey($dll.FullName) -and $dll.Name -notin $runtimeDlls) {
+    throw "Unexpected DLL in package root: $($dll.Name)"
+  }
 }
 $publisher = $null
 foreach ($name in $binaries) {

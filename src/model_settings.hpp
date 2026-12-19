@@ -14,6 +14,7 @@ struct ModelSettings {
   std::array<std::wstring,4> directories{};
   int idle_minutes = kDefaultIdleMinutes; // 0 keeps the model warm.
   std::string hotwords; // Explicit hints; only Qwen supports them here.
+  bool smart_correction = true; // Local 4B correction; disabling frees ~4.4 GiB VRAM.
 };
 bool ParseModelSettings(const std::string& text, ModelSettings& result);
 std::string SerializeModelSettings(const ModelSettings& settings);

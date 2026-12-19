@@ -54,6 +54,7 @@ constexpr UINT_PTR kTrackingTimer = 1;
 struct IncomingCommit {
   std::wstring text;
   std::uint64_t id = 0, connection = 0, preview = 0;
+  bool direct = false;
 };
 
 IUnknown* ContextIdentity(ITfContext* context) {
@@ -69,7 +70,7 @@ std::wstring ConfiguredHotkeyPath() {
 enum class CompositionEdit { SetPreedit, Commit, Cancel };
 
 bool EatsKey(KeyAction action) {
-  return action != KeyAction::Pass && action != KeyAction::PassAfterClear;
+  return action != KeyAction::Pass;
 }
 
 bool NeedsVoicePipe(KeyAction action) {
@@ -142,8 +143,9 @@ TF_DISPLAYATTRIBUTE SolidInputUnderline() {
 
 // No SDK constant names an input underline. CLSID_VoiceIme is the one attribute this service publishes.
 TfGuidAtom InputAttributeAtom() {
-  static TfGuidAtom cached = 0;
-  if (cached != 0) return cached;
+  static std::atomic<TfGuidAtom> cached{0};
+  const TfGuidAtom existing = cached.load(std::memory_order_acquire);
+  if (existing != 0) return existing;
   ITfCategoryMgr* categories = nullptr;
   const HRESULT created = CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr,
                                            reinterpret_cast<void**>(&categories));
@@ -152,8 +154,8 @@ TfGuidAtom InputAttributeAtom() {
   const HRESULT registered = categories->RegisterGUID(CLSID_VoiceIme, &atom);
   categories->Release();
   if (FAILED(registered) || atom == 0) return 0;
-  cached = atom;
-  return cached;
+  cached.store(atom, std::memory_order_release);
+  return atom;
 }
 
 void SetInputAttribute(TfEditCookie cookie, ITfContext* context, ITfRange* range, bool underline) {
@@ -178,7 +180,7 @@ void SetInputAttribute(TfEditCookie cookie, ITfContext* context, ITfRange* range
   prop->Release();
 }
 
-class InputAttribute : public ITfDisplayAttributeInfo {
+class InputAttribute final : public ITfDisplayAttributeInfo {
  public:
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
     if (out == nullptr) return E_POINTER;
@@ -226,7 +228,7 @@ class InputAttribute : public ITfDisplayAttributeInfo {
   TF_DISPLAYATTRIBUTE attr_ = SolidInputUnderline();
 };
 
-class InputAttributeEnum : public IEnumTfDisplayAttributeInfo {
+class InputAttributeEnum final : public IEnumTfDisplayAttributeInfo {
  public:
   explicit InputAttributeEnum(ULONG index) : index_(index) {}
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
@@ -276,7 +278,7 @@ class InputAttributeEnum : public IEnumTfDisplayAttributeInfo {
   ULONG index_ = 0;
 };
 
-class VoiceService : public ITfTextInputProcessor {
+class VoiceService final : public ITfTextInputProcessor {
  public:
   VoiceService()
       : key_sink_(this), thread_sink_(this), composition_sink_(this), attribute_provider_(this), pinyin_(&rime_) {
@@ -643,12 +645,16 @@ class VoiceService : public ITfTextInputProcessor {
   bool profile_selected_ = true;
   std::uint64_t preload_connection_ = 0;  // Last notified during this keyboard focus.
   std::atomic<bool> active_{false};
+  std::atomic<int> phase_code_{0};
   std::atomic<std::uint64_t> state_id_{0};
   std::atomic<std::uint64_t> pending_preview_{0};
   // Only the TSF apartment owns these COM/window references.
   IUnknown* confirmed_context_ = nullptr;
   HWND confirmed_focus_ = nullptr;
   std::uint64_t confirmed_connection_ = 0, confirmed_preview_ = 0;
+  IUnknown* stop_context_ = nullptr;
+  HWND stop_focus_ = nullptr;
+  std::uint64_t stop_connection_ = 0, stop_state_ = 0;
   HotkeyCache hotkey_cache_;
   std::atomic<std::uint64_t> connection_generation_{0}, cancelled_commit_{0};
   std::uint64_t handled_connection_ = ~std::uint64_t{0}, handled_id_ = 0;
@@ -855,7 +861,19 @@ LRESULT CALLBACK VoiceService::WindowProc(HWND hwnd, UINT message, WPARAM wparam
     return 0;
   }
   if (message == kTrackingMessage) {
-    if (self->confirmed_connection_ != self->connection_generation_.load()) self->ReleaseConfirmedTarget();
+    const auto gen = self->connection_generation_.load();
+    const int phase = self->phase_code_.load();
+    if (self->confirmed_context_ && self->confirmed_connection_ != gen) {
+      self->confirmed_context_->Release();
+      self->confirmed_context_ = nullptr;
+      self->confirmed_focus_ = nullptr;
+    }
+    if (self->stop_context_ && (self->stop_connection_ != gen || phase == 0 || phase == 3)) {
+      self->stop_context_->Release();
+      self->stop_context_ = nullptr;
+      self->stop_focus_ = nullptr;
+      self->stop_state_ = 0;
+    }
     self->UpdateInputIndicator();self->UpdateTracking();self->TrackCaret();return 0;
   }
   if (message == WM_TIMER && wparam == kTrackingTimer) { self->TrackCaret(); return 0; }
@@ -889,10 +907,16 @@ void VoiceService::HandleCommit(const IncomingCommit& request) {
     WriteClient(ack, request.connection); return;
   }
   bool inserted = false;
-  if (request.preview && request.preview == confirmed_preview_ && request.connection == confirmed_connection_) {
+  const bool preview_authorized =
+      request.preview && request.preview == confirmed_preview_ && request.connection == confirmed_connection_;
+  const bool direct_authorized =
+      !preview_authorized && request.direct && stop_state_ && request.connection == stop_connection_;
+  if (preview_authorized || direct_authorized) {
     ITfContext* context = FocusContext();
     IUnknown* identity = ContextIdentity(context);
-    const bool same_target = identity && identity == confirmed_context_ && GetFocus() == confirmed_focus_;
+    IUnknown* expected_context = preview_authorized ? confirmed_context_ : stop_context_;
+    HWND expected_focus = preview_authorized ? confirmed_focus_ : stop_focus_;
+    const bool same_target = identity && identity == expected_context && GetFocus() == expected_focus;
     ReleaseConfirmedTarget();
     if (identity) identity->Release();
     if (same_target && OwnsForeground() && profile_selected_ && request.id > cancelled_commit_.load() &&
@@ -980,8 +1004,10 @@ void VoiceService::ReadLoop() {
       pending.erase(0, used);
       if (message.type == MsgType::InsertText && host_ != nullptr) {
         // The engine sends InsertText before the phase change to Committing on this pipe.
+        const auto preview = pending_preview_.load();
+        const bool direct = (preview == 0 && phase_code_.load() == 2);
         auto* text = new IncomingCommit{Utf8ToWide(message.text), message.request_id,
-                                        connection_generation_.load(), pending_preview_.load()};
+                                        connection_generation_.load(), preview, direct};
         if (!PostMessageW(host_, kCommitMessage, 0, reinterpret_cast<LPARAM>(text))) delete text;
       } else if (message.type == MsgType::CancelInsert) {
         cancelled_commit_.store(std::max(cancelled_commit_.load(), message.request_id));
@@ -1003,7 +1029,7 @@ void VoiceService::ReadLoop() {
     const auto pipe_name = VoicePipeName();
 #endif
     HANDLE pipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_OVERLAPPED, nullptr);
+                               FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) {
       if (WaitForSingleObject(stop_event_, 100) == WAIT_OBJECT_0) return;
       continue;
@@ -1048,9 +1074,10 @@ void VoiceService::ReadLoop() {
       buffer += received.bytes;
       failed = !deliver(buffer) || received.status == PipeReadStatus::Closed;
     }
-    const bool stopping = stop_event_ != nullptr && WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0;
+    bool stopping = false;
     {
       std::lock_guard<std::mutex> lock(write_mu_);
+      stopping = stop_event_ != nullptr && WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0;
       ++connection_generation_;
       outgoing_.clear();
       if (!stopping && pipe_ == pipe) {
@@ -1124,6 +1151,7 @@ HRESULT VoiceService::Activate(ITfThreadMgr* manager, TfClientId client_id) {
 HRESULT VoiceService::Deactivate() {
   ReleaseConfirmedTarget();
   confirmed_connection_ = confirmed_preview_ = 0;
+  stop_connection_ = stop_state_ = 0;
   if(input_indicator_) {
     input_indicator_->Detach();input_indicator_->Release();input_indicator_=nullptr;
   }
@@ -1145,12 +1173,10 @@ HRESULT VoiceService::Deactivate() {
     reader = reader_;
   }
   if (reader != nullptr) {
-    HANDLE pipe = INVALID_HANDLE_VALUE;
     {
       std::lock_guard<std::mutex> lock(write_mu_);
-      pipe = pipe_;
+      if (pipe_ != INVALID_HANDLE_VALUE) CancelIoEx(pipe_, nullptr);
     }
-    if (pipe != INVALID_HANDLE_VALUE) CancelIoEx(pipe, nullptr);
     // Every pending pipe operation observes stop_event_. Keep its storage alive
     // until the reader has drained cancellation and actually exited.
     WaitForSingleObject(reader, INFINITE);
@@ -1255,6 +1281,8 @@ KeyState VoiceService::MakeKeyState(ITfContext* context, WPARAM vk, LPARAM lpara
 }
 
 void VoiceService::ObservePhase(const Message& phase) {
+  const int code = phase.text.empty() ? 0 : (phase.text[0] - '0');
+  phase_code_ = code;
   pending_preview_ = phase.text == "3" ? phase.state_id : 0;
   state_id_ = phase.state_id;
   active_ = !phase.text.empty() && phase.text != "0";
@@ -1264,6 +1292,10 @@ void VoiceService::ReleaseConfirmedTarget() {
   if (confirmed_context_) confirmed_context_->Release();
   confirmed_context_ = nullptr;
   confirmed_focus_ = nullptr;
+  if (stop_context_) stop_context_->Release();
+  stop_context_ = nullptr;
+  stop_focus_ = nullptr;
+  stop_state_ = 0;
   // Keep the preview ID so a second key in another field cannot redirect this request.
 }
 
@@ -1272,7 +1304,10 @@ void VoiceService::SendVoice(MsgType type, ITfContext* context, WPARAM vk, WINBO
   Message message;
   message.type = type;
   message.state_id = state_id_.load();
+  const int phase = phase_code_.load();
   const bool confirms = type == MsgType::Enter && message.state_id && message.state_id == pending_preview_.load();
+  const bool stops = (type == MsgType::Enter || type == MsgType::StartListen) &&
+                     message.state_id && (phase == 1 || phase == 5);
   if (!connection || !message.state_id || !WriteClient(message, connection)) {
     if (type == MsgType::Enter || type == MsgType::Cancel) {active_=false;UpdateInputIndicator();}
     return;
@@ -1283,6 +1318,12 @@ void VoiceService::SendVoice(MsgType type, ITfContext* context, WPARAM vk, WINBO
     confirmed_preview_ = message.state_id;
     confirmed_focus_ = GetFocus();
     confirmed_context_ = ContextIdentity(context);
+  } else if (stops) {
+    ReleaseConfirmedTarget();
+    stop_connection_ = connection;
+    stop_state_ = message.state_id;
+    stop_focus_ = GetFocus();
+    stop_context_ = ContextIdentity(context);
   }
   if (type == MsgType::Cancel) ReleaseConfirmedTarget();
   if (type == MsgType::StartListen) active_ = true;
@@ -1295,7 +1336,7 @@ void VoiceService::SendVoice(MsgType type, ITfContext* context, WPARAM vk, WINBO
 }
 
 void VoiceService::DropUncommitted(ITfContext* context, const KeyState& state, const Hotkey& hotkey) {
-  // PassAfterClear and a pipe-down OpenVoice only Clear() inside Apply.
+  // Pipe-down OpenVoice and non-committing resets Clear() inside Apply.
   pinyin_.Apply(state, hotkey);
   RunComposition(context, CompositionEdit::Cancel, L"");
   bar_.Hide();
@@ -1590,7 +1631,7 @@ HRESULT VoiceService::OnKey(ITfContext* context, WPARAM vk, LPARAM lparam, WINBO
     }
     if (action == KeyAction::ToRime && !rime_.EnsureConnected()) return S_OK;
     // A host that sees eaten false does not call OnKeyDown, so the clear has to happen here.
-    if (action == KeyAction::PassAfterClear || (action == KeyAction::OpenVoice && !PipeConnected())) {
+    if (action == KeyAction::OpenVoice && !PipeConnected()) {
       DropUncommitted(context, state, hotkey);
       return S_OK;
     }
@@ -1614,10 +1655,6 @@ HRESULT VoiceService::OnKey(ITfContext* context, WPARAM vk, LPARAM lparam, WINBO
   const KeyAction decided = pinyin_.Apply(state, hotkey).action;
   switch (decided) {
     case KeyAction::Pass:
-      break;
-    case KeyAction::PassAfterClear:
-      RunComposition(context, CompositionEdit::Cancel, L"");
-      bar_.Hide();
       break;
     case KeyAction::ToRime: {
       const bool processed = rime_.connected();
@@ -1672,7 +1709,7 @@ HRESULT VoiceService::OnKeyUp(ITfContext* context, WPARAM vk, WINBOOL* eaten, bo
   return S_OK;
 }
 
-class Factory : public IClassFactory {
+class Factory final : public IClassFactory {
  public:
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
     if (out == nullptr) return E_POINTER;

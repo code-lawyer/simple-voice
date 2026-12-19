@@ -34,7 +34,46 @@ struct RimeRuntime {
   std::string user_utf8;
   std::string personal_generation;
   BY_HANDLE_FILE_INFORMATION personal_file{};
+  BY_HANDLE_FILE_INFORMATION preferences_file{};
+  bool preferences_cached = false;
+  bool preferences_learning = true;
 };
+
+bool SameFileIdentity(const BY_HANDLE_FILE_INFORMATION& a, const BY_HANDLE_FILE_INFORMATION& b) {
+  return (a.nFileIndexHigh || a.nFileIndexLow) &&
+         a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+         a.nFileIndexHigh == b.nFileIndexHigh &&
+         a.nFileIndexLow == b.nFileIndexLow &&
+         a.nFileSizeHigh == b.nFileSizeHigh &&
+         a.nFileSizeLow == b.nFileSizeLow &&
+         CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0;
+}
+
+bool CurrentLearning(RimeRuntime& runtime) {
+  const auto path = (std::filesystem::path(runtime.user_path).parent_path() / "preferences.ini").wstring();
+  const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    runtime.preferences_file = {};
+    runtime.preferences_cached = true;
+    runtime.preferences_learning = true;
+    return true;
+  }
+  BY_HANDLE_FILE_INFORMATION current{};
+  const bool have_info = GetFileInformationByHandle(file, &current) != FALSE;
+  CloseHandle(file);
+  if (have_info && runtime.preferences_cached && SameFileIdentity(current, runtime.preferences_file)) {
+    return runtime.preferences_learning;
+  }
+  const bool learning = LoadInputPreferences(path).learning;
+  if (have_info) {
+    runtime.preferences_file = current;
+    runtime.preferences_cached = true;
+    runtime.preferences_learning = learning;
+  }
+  return learning;
+}
 
 RimeRuntime& Runtime() {
   static RimeRuntime runtime;
@@ -90,7 +129,7 @@ void ConfigurePersonal(RimeRuntime& runtime) {
     const auto temporary=target.wstring()+L"."+std::to_wstring(GetCurrentProcessId())+L".tmp";
     { std::ofstream output(std::filesystem::path(temporary),std::ios::binary); if(!output) return;
       output.write(content.data(),content.size()); output.flush(); if(!output) return; }
-    if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) { DeleteFileW(temporary.c_str()); return; }
+    if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(temporary.c_str()); return; }
   }
   runtime.personal_generation=generation; runtime.personal_file=current;
   // These files are generated snapshots, never the authoritative user terms.
@@ -286,7 +325,7 @@ bool RimeSession::Start(const std::wstring& shared_dir, const std::wstring& user
   }
 
   ConfigurePersonal(runtime);
-  learning_=LoadInputPreferences((std::filesystem::path(user_path).parent_path()/"preferences.ini").wstring()).learning;
+  learning_=CurrentLearning(runtime);
   personal_generation_=runtime.personal_generation;
   const uintptr_t session=CreateConfiguredSession(api,learning_,runtime.personal_generation);
   if (session == 0) {
@@ -317,6 +356,7 @@ void RimeSession::Shutdown() {
     runtime.shared_utf8.clear();
     runtime.user_utf8.clear();
     runtime.personal_generation.clear(); runtime.personal_file={};
+    runtime.preferences_file={}; runtime.preferences_cached=false; runtime.preferences_learning=true;
   }
   api_ = nullptr;
   ready_ = false;
@@ -377,7 +417,7 @@ bool RimeSession::SetLearning(bool enabled) {
 void RimeSession::RefreshResources() {
   auto& runtime=Runtime(); auto* api=static_cast<RimeApi*>(api_);
   ConfigurePersonal(runtime);
-  const auto next=LoadInputPreferences((std::filesystem::path(runtime.user_path).parent_path()/"preferences.ini").wstring()).learning;
+  const auto next=CurrentLearning(runtime);
   if(learning_==next && personal_generation_==runtime.personal_generation) return;
   const auto replacement=CreateConfiguredSession(api,next,runtime.personal_generation);
   if (!replacement) return;

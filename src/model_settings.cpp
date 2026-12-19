@@ -46,7 +46,7 @@ const wchar_t* SpeechModelLabel(SpeechModel m) {
 }
 const wchar_t* SpeechModelDescription(SpeechModel m) {
   switch(m) {
-    case SpeechModel::Qwen3:return L"适合中英混说和英文术语。内置模型会在可用时自动加速短句。";
+    case SpeechModel::Qwen3:return L"适合中英混说和英文术语。内置模型会在可用时自动使用显卡加速识别。";
     case SpeechModel::SenseVoice:return L"适合日常普通话短句，定稿较快、内存占用较低。也支持英语、粤语、日语和韩语。";
     case SpeechModel::Whisper:return L"多语言备选。不同语言的速度和准确度取决于本机表现。";
     case SpeechModel::ChineseLegacy:return L"保留旧版中文优先方案，不适合英语或中英混说。";
@@ -63,6 +63,7 @@ std::string SerializeModelSettings(const ModelSettings& s) {
   std::string result="version=1\nmodel="+std::string(SpeechModelId(s.model))+
       "\nidle="+std::to_string(s.idle_minutes)+"\nhotwords="+s.hotwords+"\n";
   for(int i=0;i<4;++i) result+="directory"+std::to_string(i)+"="+WideToUtf8(s.directories[i])+"\n";
+  if(!s.smart_correction) result+="polish=0\n";
   return result;
 }
 bool ParseModelSettings(const std::string& text,ModelSettings& result) {
@@ -73,12 +74,18 @@ bool ParseModelSettings(const std::string& text,ModelSettings& result) {
     const auto equal=line.find('=');
     if(equal==std::string::npos || !fields.emplace(line.substr(0,equal),line.substr(equal+1)).second) return false;
   }
-  if(fields.size()!=8 || !fields.count("model") || !fields.count("idle") || !fields.count("hotwords") ||
+  const bool has_polish=fields.count("polish")!=0;
+  if(fields.size()!=(has_polish?9u:8u) || !fields.count("model") || !fields.count("idle") || !fields.count("hotwords") ||
      fields["version"]!="1") return false;
   ModelSettings next; bool known=false;
   for(auto model:{SpeechModel::Qwen3,SpeechModel::SenseVoice,SpeechModel::Whisper,SpeechModel::ChineseLegacy})
     if(fields["model"]==SpeechModelId(model)) { next.model=model; known=true; }
   if(!known) return false;
+  if(has_polish) {
+    if(fields["polish"]=="0") next.smart_correction=false;
+    else if(fields["polish"]=="1") next.smart_correction=true;
+    else return false;
+  }
   const auto& idle=fields["idle"];
   const auto number=std::from_chars(idle.data(),idle.data()+idle.size(),next.idle_minutes);
   if(number.ec!=std::errc{} || number.ptr!=idle.data()+idle.size()) return false;
@@ -131,7 +138,8 @@ std::string NormalizeSpeechHints(const std::string& hints) {
 }
 bool SameModelRuntime(const ModelSettings& a,const ModelSettings& b) {
   if(!SpeechModelId(a.model) || !SpeechModelId(b.model))return false;
-  return a.model==b.model && a.directories[static_cast<int>(a.model)]==b.directories[static_cast<int>(b.model)] &&
+  return a.model==b.model && a.smart_correction==b.smart_correction &&
+      a.directories[static_cast<int>(a.model)]==b.directories[static_cast<int>(b.model)] &&
       (a.model!=SpeechModel::Qwen3 || NormalizeSpeechHints(a.hotwords)==NormalizeSpeechHints(b.hotwords));
 }
 bool ResolveModelFiles(const std::string& root,const ModelSettings& settings,ModelFiles& f,std::string& error) {

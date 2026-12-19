@@ -20,6 +20,7 @@ colors:
   daylight-selected: "#e5edfe"
   daylight-selected-text: "#234e9b"
   daylight-hover: "#edf2fe"
+  daylight-border: "#d5dfe9"
   daylight-rule: "#e0e6ed"
   daylight-accent: "#2a62ce"
   deep-space-background: "#101b23"
@@ -62,11 +63,11 @@ typography:
     fontWeight: 400
 rounded:
   titanium-surface: "10px"
-  daylight-surface: "14px"
+  daylight-surface: "12px"
   deep-space-surface: "12px"
-  candidate: "6px"
-  daylight-candidate: "9px"
-  daylight-status-badge: "7px"
+  candidate: "6.5px"
+  daylight-candidate: "8.5px"
+  daylight-status-badge: "7.5px"
 spacing:
   surface-inset: "16px"
   candidate-inset: "6px"
@@ -174,7 +175,7 @@ Simple Voice 的原生 Windows 浮层以可读文字和明确状态形成干净�
 
 用户已确认钛银、极昼、深空三套皮肤全部内置并可切换。默认钛银的冷银灰与深青呈现仪表分节；极昼用净白、蓝色和连续圆角表达轻盈；深空用石墨、冰青和细轮廓适应暗色编辑环境。三套共用布局与行为，Windows 高对比度颜色始终优先。
 
-原生设置与语音预览编辑器沿用同一中文字体。设置采用钛银导航栏与系统窗口色的表单，选中的皮肤显示在候选条预览中。表单保留 Windows 控件的键盘和焦点行为。
+原生设置、预览编辑器、近期词语审阅与快捷键对话框沿用同一中文字体与钛银低饱和控件体系。设置采用钛银导航栏与系统窗口色的表单，选中的皮肤同时在语音预览与候选条缩略预览中实时反映。表单保留 Windows 控件的键盘和焦点行为。
 
 用户于 2026-11-15 选定 A「声核」作为 Simple Voice / 轻音输入法的品牌标记。极简、本地的定位落在单色开口圆框与中央胶囊上：圆框表达本机空间，胶囊表达声音。它补充产品身份，不改变三套皮肤、文字层级或状态图标；品牌保持静态，与独立的「中 / A」输入模式分开。
 
@@ -187,7 +188,7 @@ Simple Voice 的原生 Windows 浮层以可读文字和明确状态形成干净�
 - 设置保持中性，编辑与保存使用原生控件及明确文字反馈。
 - 声核在小尺寸保留开口与中央胶囊，品牌身份与输入模式各自表达。
 
-本规范提取自 `src/ui_theme.hpp`、`src/confirm_box.cpp`、`src/candidate_bar.cpp`、`src/preferences_window.cpp` 和 `src/engine_main.cpp`，记录已实现的原生组件。前置 YAML 为规范 token；其中可移植的 `px` 长度表示 Windows DIP（96 DPI 基准逻辑像素），原生实现通过 `UiPx` 按窗口 DPI 换算。`docs/design/skin-preview/index.html` 是浏览器比较原型，其列式排版与展示尺寸不规定原生应用布局。
+本规范提取自 `src/ui_theme.hpp`、`src/ui_controls.hpp`、`src/confirm_box.cpp`、`src/candidate_bar.cpp`、`src/preferences_window.cpp`、`src/preferences_view.cpp` 和 `src/engine_main.cpp`，记录已实现的原生组件。前置 YAML 为规范 token；其中可移植的 `px` 长度表示 Windows DIP（96 DPI 基准逻辑像素），原生实现通过 `UiPx` 按窗口 DPI 换算。
 
 品牌几何与资源另据 `tools/build-brand-icons.ps1`、`assets/brand/*.svg`、`src/brand_resources.h`、`src/brand.rc`、`src/brand_icon.hpp` 和 `src/input_indicator.*` 提取。矢量坐标使用 24 单位设计空间；ICO 尺寸是实际像素，不与浮层 DIP token 混用。
 
@@ -209,7 +210,7 @@ Simple Voice 的原生 Windows 浮层以可读文字和明确状态形成干净�
 | `*-secondary` | 状态文字、操作提示、未选中的候选序号、设置入口和滚动条；异常与待核实状态的图标也使用此色。 |
 | `*-selected` / `*-selected-text` | 选中候选背景与文字；序号和正文共同使用选中前景。 |
 | `*-hover` | 未选中候选及设置入口的鼠标悬停底色；普通模式保留正文或次要文字原本的前景职责。 |
-| `*-border` | 钛银与深空的细外轮廓。极昼不绘制常规外描边。 |
+| `*-border` | 钛银、深空的细外轮廓，以及极昼用于区分白色编辑区的极淡外描边（`#d5dfe9`）。 |
 | `*-rule` | 语音分隔及候选设置入口的竖线；极昼仅保留设置入口分隔。 |
 | `brand-ink` / `brand-paper` | 声核的黑白前景；系统品牌徽标为黑标白底，引擎托盘按系统主题使用透明底黑标或白标。 |
 | `brand-badge-outline` | 静态系统品牌徽标的半透明黑色细边；不扩展为浮层描边角色。 |
@@ -259,7 +260,7 @@ Simple Voice 的原生 Windows 浮层以可读文字和明确状态形成干净�
 
 ## Elevation & Depth
 
-深度由实色表面、候选色块、细分隔及 Windows 原生窗口阴影共同表达。两个窗口类均请求 `CS_DROPSHADOW`，实际阴影由 Windows 决定，没有项目自定义的模糊半径、偏移或透明度 token。钛银与深空用细外轮廓稳定边界；极昼省略外描边和语音内分隔，以净白连续表面与系统抬升形成层次。
+深度由实色表面、候选色块、细分隔及 Windows 原生窗口阴影共同表达。两个浮层窗口类均请求 `CS_DROPSHADOW`，并在 Windows 11 上通过 `DwmSetWindowAttribute` 启用系统圆角与边界色（Windows 10 回退至区域裁切），不自定义模糊半径或透明玻璃。钛银与深空用细外轮廓稳定边界；极昼省略语音内分隔，以净白连续表面、极淡边界线与系统抬升形成层次。
 
 绘制采用完整离屏帧提交，避免只出现背景的闪烁。录音、校准和待确认状态通过文字与线条图标立即更新；当前原生组件没有装饰性循环动画、渐变过渡、透明玻璃或背景模糊。
 
@@ -269,7 +270,7 @@ Simple Voice 的原生 Windows 浮层以可读文字和明确状态形成干净�
 
 外轮廓使用各皮肤的 `*-surface` 圆角，并应用于语音与候选窗口的实际区域裁切。钛银偏紧凑，极昼更柔和，深空居中。选中与 hover 候选使用 `candidate` 圆角，极昼单独使用 `daylight-candidate`；这是局部高亮形状，不改变候选条尺寸。
 
-图标由 GDI 细线绘制：麦克风、校准滑杆及待确认勾号各自承担状态含义。钛银采用方形状态点和选中项细下沿；极昼与深空采用圆形状态点，极昼额外使用浅蓝圆角图标底。外描边、分隔与图标线宽均以 1 DIP 为基准，并至少绘制一个物理像素。
+图标与浮层圆角均在离屏 32 位 DIB 中进行亚像素抗锯齿矢量绘制：麦克风、校准滑杆、待确认勾号与录音态右侧 4 柱实时音量提示各自承担状态含义。钛银采用圆角小方状态点和选中项细下沿；极昼与深空采用圆形状态点，极昼额外使用浅蓝圆角图标底。外描边、分隔与图标线宽均以 1 DIP 为基准，并至少绘制一个物理像素。
 
 声核品牌另用固定矢量几何：24 单位画布上的圆角围合在右下方留开口，中央为竖向胶囊，端点与连接均为圆角。外框描边为 3.4 单位，中央描边为 4.4 单位；黑白版本共用相同路径。系统品牌徽标在白色圆角底板内将标记等比缩至 75%，并在两轴各平移 3 单位。小尺寸保留这组轮廓关系，不叠加文字、渐变、发光或录音动画。
 
@@ -293,9 +294,9 @@ Simple Voice 的原生 Windows 浮层以可读文字和明确状态形成干净�
 
 | 状态 | 视觉与提示 |
 | --- | --- |
-| 正在听 | 麦克风线图标、临时识别正文；提示停顿自动校准、Enter 停录预览、Esc 取消。 |
+| 正在听 | 麦克风线图标、右侧 4 柱实时音量指示与临时识别正文；提示按 Enter 停录预览、Esc 取消（停顿不会自动停录）。 |
 | 正在校准文字 | 校准线图标与当前文字；提示校准后预览并确认。 |
-| 待确认 | 勾号、最终预览文字；提示 Enter 写入、右键编辑 / 复制、Esc 取消。 |
+| 待确认 | 勾号、最终预览文字；提示 Enter 写入、Esc 取消，底部右侧提供不夺焦点的「编辑」「复制」「原文」快捷按钮，也支持右键菜单。 |
 | 正在写入正文 | 校准线图标；提示等待应用确认。 |
 | 语音暂不可用 | 明确状态文字与失败原因；底部提供右键查看设置 / 编辑预览、Esc 关闭，图标采用次要前景。 |
 | 写入结果待核实 | 提醒先核对正文，确认未写入后再重试，避免把未知结果画成成功。 |
@@ -317,7 +318,7 @@ Simple Voice 的原生 Windows 浮层以可读文字和明确状态形成干净�
 
 ### Native preferences
 
-左侧栏使用声核标记，提供「输入偏好」「我的词语」「语音设备」「使用诊断」「本地模型」「备份恢复」六个入口。输入偏好页展示当前语音快捷键。用户选择钛银、极昼或深空时，示例候选条立即刷新，点击「保存设置」后应用到输入浮层。
+左侧栏使用声核标记，提供「输入偏好」「我的词语」「语音设备」「使用诊断」「本地模型」「备份恢复」六个入口。输入偏好页以键帽胶囊展示当前语音快捷键。用户选择钛银、极昼或深空时，语音浮层与候选条组合预览立即刷新，点击「保存设置」后应用到输入浮层。
 
 窄窗口的候选预览按可用宽度展示完整示例词。窗口缩小时，正在编辑的字段随表单滚入视口。从托盘重开已最小化的设置时，恢复原窗口并显示所选页面。
 
@@ -342,17 +343,11 @@ Simple Voice 的原生 Windows 浮层以可读文字和明确状态形成干净�
 
 ### Native evidence
 
-`docs/design/skins/` 中的 `titanium-voice.png`、`titanium-candidate.png`、`daylight-voice.png`、`daylight-candidate.png`、`deep-space-voice.png`、`deep-space-candidate.png` 是本项目 UI 测试工具对实际原生窗口的截图，均非生成图或第三方素材。状态、长文、DPI 和 hover 的完整证据在 `build/skins-2026-11-15/`；最终审查见该目录的 `native-skin-review-verdict.md`。
+`docs/design/skins/` 中的 `titanium-voice.png`、`titanium-candidate.png`、`daylight-voice.png`、`daylight-candidate.png`、`deep-space-voice.png`、`deep-space-candidate.png` 是本项目原生 UI 检查工具 `voiceime_ui_check.exe` 对实际原生窗口的截图，均非生成图或第三方素材。开发与回归时对钛银、极昼、深空三套皮肤分别运行 `voiceime_ui_check.exe`，核对状态、长文、hover、高对比度与合成 `WM_DPICHANGED` 客户区布局。
 
-本次设置、编辑器与新增浮层提示的原生 fixture 截图在 `.impeccable/review/{titanium,daylight,deep-space}/`，审查范围与复审状态见 `docs/research/ui-review-2026-11-15.md`。`preferences-bottom-dpi-192.png` 是合成 `WM_DPICHANGED` 后的客户区截图，只证明所捕获客户区的布局与操作可达；不验证 DWM 非客户区、真实缩放切换或物理跨屏。
+截图和注入的高对比度分支验证用于核对原生外观与键盘可达性，不替代 DWM 非客户区、真实缩放切换、物理多显示器、真人麦克风或完整屏幕阅读器验收。
 
-rc.6 的设置页审查与修复记录见 `docs/research/code-review-2026-11-16.md`，三套皮肤的确认截图位于 `build-review/public-sprint/review-ui-{titanium,daylight,deep-space}/`。沿用既定皮肤，原生 Win32 按键和控件检查不替代完整屏幕阅读器或物理多屏验收。
-
-截图和注入的高对比度分支验证用于核对原生外观；真人麦克风、用户应用现场、物理多显示器与屏幕阅读器验收仍按产品既定边界单独进行。浏览器比较原型只辅助理解三套方向。
-
-品牌证据在 `docs/design/brand/sound-core-preview.png`：`tools/render-brand-preview.ps1` 从构建后的 DLL 载入图标，通过 Windows `DrawIconEx` 绘制实际像素尺寸；其中模式示例为黑色版本。它证明所示资源渲染与静态图形表现，**不是实际任务栏截图**；系统安装后的入口显示、真实主题切换与交互由安装验收单独核对。资源来源、用途及复现方法见 `docs/design/brand/README.md`。
-
-`rc.3` 的桌面实拍 `build-professional/rc3-taskbar-supported-registration.png` 显示独立「中」模式与声核品牌图标，当时 `GetActiveProfile` 返回 `caps=0x20000`。`rc.4` 的终端兼容验证另见 [`rc.4` 验证记录](docs/releases/v0.2.0-rc.4-validation.md)。
+品牌资源静态预览见 `docs/design/brand/sound-core-preview.png`，本机 Windows 任务栏实际展示见 `docs/design/brand/windows-taskbar.png`，资源来源与复现方法见 `docs/design/brand/README.md`。`rc.4` 的终端兼容验证另见 [`rc.4` 验证记录](docs/releases/v0.2.0-rc.4-validation.md)。
 
 先前「中 简体」未显示品牌的故障范围收敛到旧注册与配置刷新链路：更换图标、索引或仅重启 `TextInputHost` 均未解决，清理并刷新配置后恢复。仅写回旧镜像未立即复现，不能把单个 HKCU 键认定为唯一根因。静态资源预览、注册成功与真实任务栏显示继续分开验证。
 

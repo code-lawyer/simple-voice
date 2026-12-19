@@ -160,8 +160,10 @@ class SherpaRecognizer : public Recognizer {
   using Job=std::shared_ptr<OfflineJob>;
  public:
   SherpaRecognizer(const ModelFiles& files,std::function<void(bool)> final_loaded,
-                   const std::filesystem::path& models,bool built_in)
-      : model_(files.model), qwen_(files.model == SpeechModel::Qwen3) {
+                   const std::filesystem::path& models,bool built_in,bool smart_correction)
+      : model_(files.model), qwen_(files.model == SpeechModel::Qwen3),
+        pause_precompute_(files.model == SpeechModel::Qwen3 || files.model == SpeechModel::SenseVoice),
+        smart_correction_(smart_correction) {
     streaming_model_=files.stream_encoder;streaming_decoder_=files.stream_decoder;
     streaming_joiner_=files.stream_joiner;streaming_tokens_=files.stream_tokens;
     final_model_=files.final_model;final_tokens_=files.final_tokens;
@@ -200,7 +202,7 @@ class SherpaRecognizer : public Recognizer {
       bool ok=false;
       try { ok=LoadFinalModel(); } catch(...) {}
       if(notify) notify(ok);
-      if(ok)polish_.Start(models,hotwords_);
+      if(ok && smart_correction_)polish_.Start(models,hotwords_);
       {
         std::lock_guard<std::mutex> lock(mu_);
         final_ready_=ok;
@@ -347,14 +349,14 @@ class SherpaRecognizer : public Recognizer {
     finalizing_=true;
     if(!complete_capture)warning_=kIncompleteCaptureWarning;
     if(pause_.PendingCut())DropCandidate();
-    const auto preview_end=qwen_?pause_.PreviewEnd():0;
+    const auto preview_end=pause_precompute_?pause_.PreviewEnd():0;
     if(!candidate_ && preview_end && pause_.QuietRemainder(samples_)) {
       candidate_=Schedule(preview_end,false,true);
       candidate_end_=preview_end;
     }
     if(candidate_ && pause_.QuietRemainder(samples_)) {
       // The microphone has sent only quiet frames since this exact boundary.
-      // Keep the original PCM until Qwen actually returns a usable result.
+      // Keep the original PCM until offline decode actually returns a usable result.
       work_.wait(lock,[this]{return stopping_ || candidate_->ready || (final_load_done_ && !final_ready_);});
       if(candidate_->ready && !candidate_->text.empty()) {
         committed_.push_back(std::move(candidate_));
@@ -362,7 +364,7 @@ class SherpaRecognizer : public Recognizer {
       }
     }
     DropCandidate();
-    if(!samples_.empty() && !(qwen_ && !committed_.empty() && pause_.OnlyQuiet(samples_)))
+    if(!samples_.empty() && !(pause_precompute_ && !committed_.empty() && pause_.OnlyQuiet(samples_)))
       Commit(samples_.size(),qwen_ && received_<=kRecordingSampleRate*5/2);
     samples_.clear();
     work_.wait(lock,[this]{return stopping_ || (final_load_done_ && (!final_ready_ || (!decoding_ && chunks_.empty())));});
@@ -390,7 +392,8 @@ class SherpaRecognizer : public Recognizer {
     ULONGLONG correction_ms=0,decode_ms=0;
     size_t accelerated=0;
     for(auto& job:committed_) {decode_ms+=job->decode_ms;accelerated+=job->gpu;}
-    if(warning_.empty() && !MayChangeTranscript(text))outcome="identity";
+    if(!smart_correction_) outcome="disabled";
+    else if(warning_.empty() && !MayChangeTranscript(text))outcome="identity";
     else if(warning_.empty()) {
       const auto& only=committed_.front();
       if(committed_.size()==1 && only->text==text && !only->correction.empty()) {
@@ -477,10 +480,14 @@ class SherpaRecognizer : public Recognizer {
     job->pcm.assign(samples_.begin(),samples_.begin()+count);
     // Qwen punctuation and number formatting depend on trailing context.
     // These zeros belong only to the offline candidate, never to capture or draft.
-    if(at_pause) job->padding=count<2*kRecordingSampleRate ? kRecordingSampleRate*55/100 : SpeechPause::tail;
+    // Never pad an acceleratable segment past segment_limit (15 s) or it would
+    // miss the pre-warmed Vulkan canonical buckets.
+    if(at_pause) {
+      const std::size_t desired = count<2*kRecordingSampleRate ? kRecordingSampleRate*55/100 : SpeechPause::tail;
+      job->padding = count < SpeechPause::segment_limit ? std::min(desired, SpeechPause::segment_limit - count) : 0;
+    }
     job->retry_short=retry_short;
-    job->try_gpu=SpeechPause::CanAccelerate(count) &&
-                 !HasMixedChineseEnglish(partial_);
+    job->try_gpu=qwen_ && SpeechPause::CanAccelerate(count);
     // Qwen normally generates the language tag one token at a time. For a
     // short, consistently Chinese draft, prefill that tag in the prompt.
     // Keep automatic language detection for names, mixed scripts and retries.
@@ -511,10 +518,10 @@ class SherpaRecognizer : public Recognizer {
   void PrepareSegments() {
     for(;;) {
       const auto offset=received_-samples_.size();
-      auto cut=qwen_?pause_.Scan(samples_,confirmed_speech_>offset?confirmed_speech_-offset:0):0;
+      auto cut=pause_precompute_?pause_.Scan(samples_,confirmed_speech_>offset?confirmed_speech_-offset:0):0;
       bool at_pause=cut!=0;
       if(!cut && samples_.size()>SpeechPause::segment_limit) {
-        cut=qwen_?pause_.PreviewEnd():0;
+        cut=pause_precompute_?pause_.PreviewEnd():0;
         at_pause=cut!=0;
         if(!cut) {
           const auto part=SegmentAudio(samples_).front();
@@ -526,24 +533,27 @@ class SherpaRecognizer : public Recognizer {
       samples_.erase(samples_.begin(),samples_.begin()+cut);
       pause_={};
     }
-    if(!qwen_)return;
+    if(!pause_precompute_)return;
     // A cough or chair noise can end acoustic silence. Retain the full PCM
     // until two actual draft tokens fall on the far side of the pause.
     if(const auto pending=pause_.PendingCut()) {
       if(candidate_ && candidate_end_!=pending)DropCandidate();
       return;
     }
-    const auto gated=use_gpu_ && committed_.empty()?pause_.GatedPreviewEnd(samples_):0;
+    const bool fast_offline=use_gpu_ || model_==SpeechModel::SenseVoice;
+    const auto gated=fast_offline && committed_.empty()?pause_.GatedPreviewEnd(samples_):0;
     const auto early=committed_.empty()?pause_.ShortPreviewEnd():0;
     const auto end=gated?gated:early?early:pause_.PreviewEnd();
     if(candidate_ && candidate_end_!=end)DropCandidate();
     if(end && !candidate_ && final_ready_ && !decoding_ && chunks_.empty()) {
-      // Keep the slower CPU decoder free for a resumed phrase.
-      if((!use_gpu_ || HasMixedChineseEnglish(partial_)) &&
-         (gated || end>=SpeechPause::early_limit) && !pause_.StablePause())return;
+      // Keep the slower CPU Qwen decoder free for a resumed phrase.
+      if(!fast_offline && (gated || end>=SpeechPause::early_limit) && !pause_.StablePause())return;
       candidate_=Schedule(end,false,true);
-      if(gated)candidate_->padding+=SpeechPause::tail-SpeechPause::frame;
-      else if(early)candidate_->padding+=SpeechPause::tail-4*SpeechPause::frame;
+      std::size_t extra = 0;
+      if(gated) extra = SpeechPause::tail-SpeechPause::frame;
+      else if(early) extra = SpeechPause::tail-4*SpeechPause::frame;
+      if(extra && end + candidate_->padding < SpeechPause::segment_limit)
+        candidate_->padding = std::min(candidate_->padding + extra, SpeechPause::segment_limit - end);
       candidate_end_=end;
     }
   }
@@ -577,7 +587,7 @@ class SherpaRecognizer : public Recognizer {
         // The live draft may have missed a language switch or quoted term.
         if(use_gpu_ && job->try_gpu) {
           try {text=gpu_.Decode(wave);} catch(...) {text.clear();}
-          if(NeedsReferenceDecode(text))text.clear();
+          if(HasUnknownSpeech(text))text.clear();
           job->gpu=!text.empty();
         }
         if(text.empty())text = DecodeSegment(wave,job->mandarin);
@@ -601,7 +611,7 @@ class SherpaRecognizer : public Recognizer {
         job->decode_ms=GetTickCount64()-start;
         // A pause candidate is immutable. Only this same job, if committed
         // alone and unchanged, may later supply the checked preview.
-        if(use_polish_ && candidate_==job && committed_.empty() && !forced_ && warning_.empty() &&
+        if(smart_correction_ && use_polish_ && candidate_==job && committed_.empty() && !forced_ && warning_.empty() &&
            !pause_.PendingCut() && !job->recovered && MayChangeTranscript(job->text)) {
           const auto began=GetTickCount64();
           lock.unlock();
@@ -655,6 +665,8 @@ class SherpaRecognizer : public Recognizer {
   bool final_load_done_=false,final_ready_=false;
   const SpeechModel model_;
   const bool qwen_;
+  const bool pause_precompute_;
+  const bool smart_correction_;
   mutable std::mutex mu_;
   std::vector<std::int16_t> samples_;
   std::vector<float> stream_wave_;
@@ -675,10 +687,6 @@ class SherpaRecognizer : public Recognizer {
 
 }  // namespace
 
-std::unique_ptr<Recognizer> MakeSherpaRecognizer(const std::string& model_dir, bool chinese_only) {
-  ModelSettings settings;if(chinese_only)settings.model=SpeechModel::ChineseLegacy;
-  return MakeSherpaRecognizer(model_dir,settings);
-}
 std::unique_ptr<Recognizer> MakeSherpaRecognizer(const std::string& model_dir,
     const ModelSettings& settings,std::string* error,ModelStartup startup,std::function<void(bool)> final_loaded) {
   ModelFiles files;std::string reason;
@@ -688,7 +696,7 @@ std::unique_ptr<Recognizer> MakeSherpaRecognizer(const std::string& model_dir,
   const auto managed=VoiceUserDataDirectory()+L"\\models\\"+Utf8ToWide(SpeechModelFolder(settings.model));
   const bool built_in=directory.empty() ||
       CompareStringOrdinal(directory.c_str(),-1,managed.c_str(),-1,TRUE)==CSTR_EQUAL;
-  auto recognizer=std::make_unique<SherpaRecognizer>(files,std::move(final_loaded),Utf8ToWide(model_dir),built_in);
+  auto recognizer=std::make_unique<SherpaRecognizer>(files,std::move(final_loaded),Utf8ToWide(model_dir),built_in,settings.smart_correction);
   if(!recognizer->ready() || (startup==ModelStartup::Full && !recognizer->WaitFinalLoad())) {
     if(error)*error="模型未能加载，请检查文件是否匹配此型号。";return nullptr;
   }

@@ -91,6 +91,8 @@ void InferenceClient::Launch() noexcept {
     auto dir=models_/folder;
     const auto exe=ExecutableDirectory();
     if(!fs::is_directory(dir) && !exe.empty())dir=fs::path(exe)/L"models"/folder;
+    const auto shared=VoiceUserDataDirectory();
+    if(!fs::is_directory(dir) && !shared.empty())dir=fs::path(shared)/L"models"/folder;
     if(!fs::is_directory(dir)) {Retire("unavailable");return;}
     auto instance=std::make_unique<Process>();
     if(!instance->Launch(fs::absolute(dir),kind_,hints_)) {Retire("launch-failed");return;}
@@ -112,7 +114,8 @@ bool InferenceClient::Ready() {
     status_="gpu";failures_=0;
     return process_->ready=true;
   }
-  if(wait==WAIT_TIMEOUT && GetTickCount64()-process_->started<90000)return false;
+  const ULONGLONG ready_limit = (status_ == "priming") ? 5000 : 90000;
+  if(wait==WAIT_TIMEOUT && GetTickCount64()-process_->started<ready_limit)return false;
   if(wait==WAIT_OBJECT_0) {
     status_=process_->Result();
     if(status_=="gpu" || status_=="cpu") {
@@ -127,10 +130,10 @@ void InferenceClient::PrimeAfterIdle() {
   if(kind_!=InferenceKind::Asr || !Ready())return;
   auto& p=*process_;
   const auto now=GetTickCount64();
-  if(now-p.last_activity<3000)return;
-  // A sleeping GPU can add hundreds of milliseconds at stop. Wake it with
-  // the local calibration signal while the CPU is already taking dictation.
-  // A very early stop will just use CPU, never wait for this signal.
+  // Only ping after genuine deep GPU sleep (>= 2 minutes idle), not every 3 s.
+  if(now-p.last_activity<120000)return;
+  // Wake a sleeping GPU with one lightweight local calibration signal while
+  // the CPU is already taking dictation.
   p.wire->bytes=0;
   p.started=now;
   p.ready=false;
@@ -138,7 +141,22 @@ void InferenceClient::PrimeAfterIdle() {
   if(!SetEvent(p.request))Retire("crashed");
 }
 std::string InferenceClient::Request(const void* data,size_t bytes,unsigned timeout_ms) {
-  if(!bytes || !Ready() || bytes>sizeof(InferenceWire::payload))return {};
+  if(!bytes || bytes>sizeof(InferenceWire::payload))return {};
+  if(process_ && !process_->ready && status_=="priming") {
+    // Allow a brief in-flight GPU wake ping to finish instead of immediately
+    // falling back to a ~1.5 s CPU decode.
+    const auto wait_prime=process_->Wait(std::min<unsigned>(timeout_ms,250));
+    if(wait_prime==WAIT_OBJECT_0) {
+      status_=process_->Result();
+      if(status_=="gpu" || status_=="cpu") {
+        process_->last_activity=GetTickCount64();
+        process_->ready=true;
+      } else Retire(status_);
+    } else if(wait_prime!=WAIT_TIMEOUT) {
+      Retire("probe-failed");
+    }
+  }
+  if(!Ready())return {};
   auto& p=*process_;
   InterlockedExchange(&p.wire->cancelled,0);
   std::memcpy(p.wire->payload,data,bytes);
@@ -160,7 +178,7 @@ std::string InferenceClient::Request(const void* data,size_t bytes,unsigned time
   return {};
 }
 std::string InferenceClient::Decode(const std::vector<float>& wave) {
-  auto text=Request(wave.data(),wave.size()*sizeof(float),wave.size()<=80000?850:2000);
+  auto text=Request(wave.data(),wave.size()*sizeof(float),wave.size()<=80000?1500:3500);
   return CanCorrect(text)?text:std::string{};
 }
 std::string InferenceClient::Correct(const std::string& source,std::string& status,std::string* test_candidate) {
@@ -189,11 +207,11 @@ std::string InferenceClient::Correct(const std::string& source,std::string& stat
     auto candidate=Request(part.data(),part.size(),static_cast<unsigned>(deadline-now));
     if(test_candidate)*test_candidate+=candidate;
     if(candidate.empty()) {status=process_ && !Draining()?"invalid":status_;return source;}
-    if(SafeCorrection(part,candidate))output+=candidate;
+    if(SafeCorrection(part,candidate,hints_))output+=candidate;
     else {rejected=true;output+=part;}
     pos+=size;
   }
-  if(!SafeCorrection(source,output)) {status="protected";return source;}
+  if(!SafeCorrection(source,output,hints_)) {status="protected";return source;}
   status=output!=source?"accepted":rejected?"protected":"unchanged";
   return output;
 }

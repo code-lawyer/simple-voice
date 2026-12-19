@@ -56,7 +56,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.real_models
         run: |
           ./tools/download_models.ps1 -Use7Zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./build/voiceime_engine.exe --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/download_models.ps1 -OnlyModel chinese-legacy -Use7Zip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./build/voiceime_engine.exe --check-chinese
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

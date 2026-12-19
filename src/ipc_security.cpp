@@ -136,7 +136,7 @@ bool ClientHandshake(HANDLE pipe, HWND window, HANDLE stop, Message& initial, st
   Message hello; hello.type = MsgType::ClientHello;
   hello.client_window = reinterpret_cast<std::uintptr_t>(window);
   const auto bytes = Encode(hello);
-  if (bytes.empty() || !WritePipeBytes(pipe, bytes, deadline.event())) return false;
+  if (bytes.empty() || !WritePipeBytes(pipe, bytes, stop, deadline.event())) return false;
   bool ready = false;
   remaining.clear();
   for (;;) {

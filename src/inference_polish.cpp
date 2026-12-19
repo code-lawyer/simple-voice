@@ -4,6 +4,7 @@
 #include "llama.h"
 #include <algorithm>
 #include <exception>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -25,7 +26,10 @@ class Polish final:public InferenceBackend {
   IMPORT(lib,llama_get_memory);
   IMPORT(lib,llama_memory_clear);
   IMPORT(lib,llama_tokenize);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   IMPORT(lib,llama_decode);
+#pragma GCC diagnostic pop
   IMPORT(lib,llama_get_logits_ith);
   IMPORT(lib,llama_vocab_n_tokens);
   IMPORT(lib,llama_vocab_is_eog);
@@ -42,6 +46,8 @@ class Polish final:public InferenceBackend {
 
   std::string Generate(const std::string& text,const std::string& hints) {
     const auto prompt=DictationPrompt(text,hints);
+    // Keep prompt strictly inside cp.n_batch (1536) leaving >= 512 tokens in
+    // n_ctx (2048) for generation; never submit a batch larger than cp.n_batch.
     std::vector<llama_token> tokens(1536);
     int n=llama_tokenize(vocab,prompt.data(),static_cast<int>(prompt.size()),tokens.data(),
                          static_cast<int>(tokens.size()),true,true);
@@ -105,7 +111,8 @@ class Polish final:public InferenceBackend {
     if(!model)throw std::runtime_error("polish-model");
     vocab=llama_model_get_vocab(model);
     auto cp=llama_context_default_params();
-    cp.n_ctx=2048;cp.n_batch=1536;cp.n_threads=6;cp.n_threads_batch=6;
+    const int threads=std::clamp<int>(static_cast<int>(std::thread::hardware_concurrency()),2,6);
+    cp.n_ctx=2048;cp.n_batch=1536;cp.n_threads=threads;cp.n_threads_batch=threads;
     context=llama_init_from_model(model,cp);
     if(!vocab || !context)throw std::runtime_error("polish-context");
   }

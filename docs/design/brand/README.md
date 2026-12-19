@@ -13,7 +13,7 @@
 
 ## 来源与复现
 
-矢量路径由本项目原创，依据用户选定概念重新构建，不包含第三方 Logo。源路径和导出程序在 `tools/build-brand-icons.ps1`；可编辑 SVG 和原生 ICO 在 `assets/brand`；资源表在 `src/brand.rc`。预览由 `tools/render-brand-preview.ps1` 直接载入构建后的 DLL 并通过 Windows `DrawIconEx` 绘制，**不是实际任务栏截图**。
+矢量路径由本项目原创，依据用户选定概念重新构建，不包含第三方 Logo。源路径和导出程序在 `tools/build-brand-icons.ps1`；可编辑 SVG 和原生 ICO 在 `assets/brand`；资源表在 `src/brand.rc`。`sound-core-preview.png` 为从构建后的 DLL 载入原生图标并通过 Windows `DrawIconEx` 绘制的静态资源预览，**不是实际任务栏截图**。
 
 图标采用多尺寸、32 位透明及品牌与模式分离约定。注册使用 `ITfCategoryMgr` 和 `ITfInputProcessorProfileMgr`，迁移旧版完整 HKCU 注册镜像，由系统 API 保存当前用户启用状态。`rc.4` 增加 Windows 终端所需的兼容类别，输入服务仅在有权限的桌面进程访问本地数据。[Microsoft 输入法要求](https://learn.microsoft.com/en-us/windows/apps/develop/input/input-method-editor-requirements)
 

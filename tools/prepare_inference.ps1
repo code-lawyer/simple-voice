@@ -1,12 +1,17 @@
 ﻿# Loaded only by download_models.ps1 for installation or explicit repair.
 # CPU and streaming assets have already been verified independently.
+function Get-InferenceChildPath([string]$Relative) {
+  if (Get-Command Get-ModelChildPath -ErrorAction SilentlyContinue) { return Get-ModelChildPath $Relative }
+  return Get-ChildPath $Relative
+}
+
 function Test-InferenceResource($File, [string]$Path) {
   return [IO.File]::Exists($Path) -and ([IO.FileInfo]$Path).Length -eq [long]$File.size -and
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $File.sha
 }
 
 function Get-InferenceResource($File) {
-  $path = Get-ChildPath ('.downloads/' + $File.name)
+  $path = Get-InferenceChildPath ('.downloads/' + $File.name)
   if (Test-InferenceResource $File $path) { return $path }
   $part = $path + '.partial'
   if (-not (Test-InferenceResource $File $part)) {
@@ -20,7 +25,7 @@ function Get-InferenceResource($File) {
     Write-Host $message
     # Only an interrupted online fetch schedules one retry during a later
     # speech session. Offline setup and unsuitable hardware never opt in.
-    $marker = Get-ChildPath '.downloads/inference-retry.pending'
+    $marker = Get-InferenceChildPath '.downloads/inference-retry.pending'
     [IO.File]::WriteAllText($marker,'pending')
     $options = @('--proto','=https','--proto-redir','=https','--fail','--location','--retry','2',
                  '--connect-timeout','20','--max-time','1800','--max-filesize',"$($File.size)",'--progress-bar')
@@ -79,7 +84,7 @@ function Test-InferenceLoad([string]$Helper, [string]$Kind, [string]$Directory) 
 }
 
 function Install-InferencePack($Pack,[string]$Helper) {
-  $destination = Get-ChildPath ('models/' + $Pack.folder)
+  $destination = Get-InferenceChildPath ('models/' + $Pack.folder)
   # Recover a known compatible pack after a power loss between the two
   # directory moves. Never follow a path supplied by an old manifest.
   if (-not [IO.Directory]::Exists($destination) -and [IO.Directory]::Exists((Split-Path -Parent $destination))) {
@@ -107,16 +112,16 @@ function Install-InferencePack($Pack,[string]$Helper) {
     Test-InferenceLoad $Helper $Pack.id $destination
     return
   }
-  $cache = Get-ChildPath '.downloads'
+  $cache = Get-InferenceChildPath '.downloads'
   $required = 512MB
   foreach ($file in (@($Pack.runtime) + @($Pack.weights))) {
     $required += [long]$file.size
     if (-not [IO.File]::Exists((Join-Path $cache $file.name))) { $required += [long]$file.size }
   }
-  $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($Root))
+  $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($destination))
   if ($drive.AvailableFreeSpace -lt $required) { throw "Insufficient space. Need $([math]::Ceiling($required / 1MB)) MiB" }
   $archive = Get-InferenceResource $Pack.runtime
-  $stage = Get-ChildPath ('.downloads/inference-' + [Guid]::NewGuid().ToString('N'))
+  $stage = Get-InferenceChildPath ('.downloads/inference-' + [Guid]::NewGuid().ToString('N'))
   $payload = Join-Path $stage 'payload'
   $unpack = Join-Path $stage 'runtime'
   New-Item -ItemType Directory -Path $payload,$unpack -Force | Out-Null
@@ -150,6 +155,13 @@ function Install-InferencePack($Pack,[string]$Helper) {
       if ($previous -and -not [IO.Directory]::Exists($destination)) { Move-Item -LiteralPath $previous -Destination $destination }
       throw
     }
+    if (-not $Offline) {
+      Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+      foreach ($file in $Pack.weights) {
+        $cached = Get-InferenceChildPath ('.downloads/' + $file.name)
+        if ([IO.File]::Exists($cached)) { Remove-Item -LiteralPath $cached -Force -ErrorAction SilentlyContinue }
+      }
+    }
   } finally {
     $item = Get-Item -LiteralPath $stage -Force
     if ($item.FullName -ne $stage -or $item.Parent.FullName -ne $cache -or $item.Name -notmatch '^inference-[a-f0-9]{32}$' -or
@@ -163,9 +175,13 @@ function Install-InferencePack($Pack,[string]$Helper) {
 
 function Initialize-InferencePacks {
   $helper = Get-ChildPath 'voiceime_inference.exe'
+  if (-not [IO.File]::Exists($helper)) {
+    $fallbackHelper = Join-Path (Split-Path -Parent $PSScriptRoot) 'voiceime_inference.exe'
+    if ([IO.File]::Exists($fallbackHelper)) { $helper = $fallbackHelper }
+  }
   if (-not [IO.File]::Exists($helper)) { throw 'Missing inference helper' }
-  New-Item -ItemType Directory -Force -Path (Get-ChildPath '.downloads') | Out-Null
-  $lockFile = [IO.File]::Open((Get-ChildPath '.downloads/inference.lock'),'OpenOrCreate','ReadWrite','None')
+  New-Item -ItemType Directory -Force -Path (Get-InferenceChildPath '.downloads') | Out-Null
+  $lockFile = [IO.File]::Open((Get-InferenceChildPath '.downloads/inference.lock'),'OpenOrCreate','ReadWrite','None')
   try {
     $capacity = [int](& $helper capacity)
     if ($LASTEXITCODE) { throw 'Could not check hardware capabilities' }
@@ -180,7 +196,7 @@ function Initialize-InferencePacks {
         Write-Output "$($pack.id) - $($_.Exception.Message)"
       }
     }
-    $marker = Get-ChildPath '.downloads/inference-retry.pending'
+    $marker = Get-InferenceChildPath '.downloads/inference-retry.pending'
     if (-not $Offline -and -not $transferFailed -and [IO.File]::Exists($marker)) {
       Remove-Item -LiteralPath $marker -Force
     }

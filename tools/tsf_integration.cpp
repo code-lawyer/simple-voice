@@ -989,6 +989,36 @@ int main(int argc,char** argv) {
           Check(confirm.type==MsgType::Enter && confirm.state_id>stop.state_id,"fresh confirmation is bound to the new preview state");
           server.Phase("0");Pump(80);
         }
+        // Direct commit after explicit stop in Listening -> Finalizing -> InsertText
+        {
+          const auto before_direct = doc.store->text;
+          server.Phase("1"); Pump(80);
+          Check(Key(service, doc.context, VK_RETURN), "direct-commit stop key is handled during listening");
+          Check(server.Control().type == MsgType::Enter, "direct-commit stop forwards Enter");
+          server.Phase("2"); Pump(80);
+          server.Send(20, "停录直写。");
+          auto direct_msg = QueuedInsert(20);
+          DispatchMessageW(&direct_msg);
+          Check(doc.store->text == before_direct + L"停录直写。",
+                "direct commit inserts into the exact field stopped by the user");
+          server.Result(20, "ok");
+          server.Phase("0"); Pump(80);
+          // Focus change during Finalizing must safely reject direct commit
+          const auto after_direct = doc.store->text, second_before = second.store->text;
+          server.Phase("1"); Pump(80);
+          Check(Key(service, doc.context, VK_RETURN) && server.Control().type == MsgType::Enter,
+                "second direct-commit stop forwards Enter");
+          server.Phase("2"); Pump(80);
+          Hr(thread->SetFocus(second.manager), "switch focus during direct-commit finalizing");
+          server.Send(21, "切窗拒写。");
+          auto rejected_direct = QueuedInsert(21);
+          DispatchMessageW(&rejected_direct);
+          Check(doc.store->text == after_direct && second.store->text == second_before,
+                "changing focus during direct-commit finalizing writes into neither document");
+          server.Result(21, "fail");
+          server.Phase("0"); Pump(80);
+          Hr(thread->SetFocus(doc.manager), "restore focus to primary document");
+        }
       }
       const auto start=GetTickCount64();
       service.Deactivate();

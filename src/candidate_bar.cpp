@@ -164,6 +164,7 @@ void CandidateBar::EnsureWindow() {
   if (accessible_) { accessible_->Detach(); accessible_->Release(); }
   accessible_=new CandidateAccessible(this);
   dpi_ = UiDpi(hwnd_);
+  dwm_chrome_ = UiApplyDwmChrome(hwnd_, UiPalette(skin_));
   INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_WIN95_CLASSES};
   InitCommonControlsEx(&controls);
   tooltip_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW,nullptr,
@@ -231,7 +232,8 @@ void CandidateBar::Layout() {
   }
   SelectObject(dc,old); DeleteObject(font); ReleaseDC(hwnd_,dc);
   const auto placed=PlacePopup(caret_,window_,work,x+pad+settings,height,UiPx(5,dpi_),UiPx(16,dpi_));
-  UiPlaceWindow(hwnd_,placed,dpi_,UiPalette(skin_).radius);
+  const auto colors=UiPalette(skin_);
+  UiPlaceWindow(hwnd_,placed,dpi_,colors.radius,&colors);
   SetWindowTextW(hwnd_,(accessible+L"设置").c_str());
   NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,hwnd_,OBJID_WINDOW,CHILDID_SELF);
   NotifyWinEvent(EVENT_OBJECT_REORDER,hwnd_,OBJID_CLIENT,CHILDID_SELF);
@@ -256,7 +258,9 @@ void CandidateBar::SetSkin(UiSkin skin) {
   skin_=skin;
   if (!hwnd_) return;
   UiDpiScope coordinates;
-  UiRoundWindow(hwnd_,dpi_,UiPalette(skin_).radius);
+  const auto colors=UiPalette(skin_);
+  dwm_chrome_=UiApplyDwmChrome(hwnd_,colors);
+  UiRoundWindow(hwnd_,dpi_,colors.radius,&colors);
   InvalidateRect(hwnd_,nullptr,FALSE);
 }
 
@@ -271,7 +275,8 @@ int CandidateBar::Hit(int x,int y) const {
 void CandidateBar::Paint() {
   UiDpiScope coordinates;
   UiPaintFrame frame(hwnd_);
-  PaintCandidateStrip(frame.dc(),frame.rect(),skin_,dpi_,items_,view_.page,view_.highlight,hover_);
+  auto canvas=frame.canvas();
+  PaintCandidateStrip(frame.dc(),frame.rect(),skin_,dpi_,items_,view_.page,view_.highlight,hover_,&canvas,dwm_chrome_);
 }
 
 LRESULT CALLBACK CandidateBar::Proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
@@ -290,7 +295,12 @@ LRESULT CALLBACK CandidateBar::Proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) 
     if (message==WM_ERASEBKGND) return 1;
     if (message==WM_DPICHANGED) { self->dpi_=HIWORD(wp); self->Layout(); return 0; }
     if (message==WM_DISPLAYCHANGE) { if(IsWindowVisible(hwnd)) self->Layout(); return 0; }
-    if (message==WM_SETTINGCHANGE || message==WM_THEMECHANGED) { InvalidateRect(hwnd,nullptr,FALSE); return 0; }
+    if (message==WM_SETTINGCHANGE || message==WM_THEMECHANGED) {
+      const auto colors=UiPalette(self->skin_);
+      self->dwm_chrome_=UiApplyDwmChrome(hwnd,colors);
+      UiRoundWindow(hwnd,self->dpi_,colors.radius,&colors);
+      InvalidateRect(hwnd,nullptr,FALSE); return 0;
+    }
     if (message==WM_MOUSEMOVE) {
       const int hit=self->Hit(static_cast<short>(LOWORD(lp)),static_cast<short>(HIWORD(lp)));
       if (hit!=self->hover_) { self->hover_=hit; InvalidateRect(hwnd,nullptr,FALSE); }

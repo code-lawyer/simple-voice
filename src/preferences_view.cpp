@@ -3,6 +3,7 @@
 #include "brand_icon.hpp"
 #include "candidate_paint.hpp"
 #include "product.hpp"
+#include "ui_controls.hpp"
 #include "utf8.hpp"
 #include <commctrl.h>
 #include <uxtheme.h>
@@ -47,17 +48,12 @@ int TextHeight(HDC dc,HWND control,int width,UINT flags=0) {
 }
 
 std::wstring DisplayCaption(std::wstring text,bool show_keys) {
-  if(!show_keys && text.size()>=4 && text.compare(text.size()-4,2,L"(&")==0 && text.back()==L')')
-    text.resize(text.size()-4);
-  return text;
+  return UiDisplayCaption(std::move(text),show_keys);
 }
 
-void RoundFill(HDC dc,RECT bounds,int diameter,COLORREF fill,COLORREF edge) {
-  const int saved=SaveDC(dc);
-  SelectObject(dc,GetStockObject(DC_BRUSH)); SetDCBrushColor(dc,fill);
-  SelectObject(dc,GetStockObject(DC_PEN)); SetDCPenColor(dc,edge);
-  RoundRect(dc,bounds.left,bounds.top,bounds.right,bounds.bottom,diameter,diameter);
-  RestoreDC(dc,saved);
+void RoundFill(HDC dc,RECT bounds,int diameter,COLORREF fill,COLORREF edge,UINT dpi=96,COLORREF backdrop=RGB(255,255,255)) {
+  const float radius_dip=static_cast<float>(diameter)*48.0f/static_cast<float>(std::max<UINT>(1,dpi));
+  UiDrawRoundBox(dc,bounds,radius_dip,dpi,fill,edge!=fill,edge,backdrop);
 }
 
 LRESULT ControlColor(HDC dc,COLORREF text,COLORREF background) {
@@ -198,53 +194,55 @@ void PreferencesWindow::BuildForm(const ModelSettings& models) {
   next(24); label(PageTitle,L"",0,0,Face::Title);
 
   page=0;
-  next(22); label(102,L"输入浮层外观(&S)",0,-145,Face::Section);
+  next(12); label(102,L"输入浮层外观(&S)",0,-145,Face::Section);
   HWND skins=combo(Skin,-132,132,CBS_OWNERDRAWFIXED|CBS_HASSTRINGS);
   for(auto choice:{UiSkin::Titanium,UiSkin::Daylight,UiSkin::DeepSpace})
     SendMessageW(skins,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(SkinLabel(choice)));
   SendMessageW(skins,CB_SETCURSEL,static_cast<int>(skin_),0);
-  next(9); Add(L"STATIC",L"候选条预览：拼音 qingyin，首选词为轻音",SkinPreview,page,0,row,0,102,SS_OWNERDRAW);
-  next(24); label(120,L"键盘与语音",0,0,Face::Section);
-  next(8); button(Learning,L"记住拼音选词习惯(&L)",0,0,BS_AUTOCHECKBOX);
+  next(8); Add(L"STATIC",L"输入浮层预览：语音确认与拼音候选",SkinPreview,page,0,row,0,132,SS_OWNERDRAW);
+  next(12); label(120,L"键盘与语音",0,0,Face::Section);
+  next(6); Add(L"BUTTON",L"记住拼音选词习惯(&L)",Learning,page,0,row,0,26,WS_TABSTOP|BS_AUTOCHECKBOX);
   SendMessageW(Field(hwnd_,Learning),BM_SETCHECK,preferences_.learning?BST_CHECKED:BST_UNCHECKED,0);
-  next(2); label(101,L"关闭后暂停读取和学习选词习惯，基础词表和「我的词语」仍可用。",22,0,Face::Detail);
+  next(2); label(101,L"关闭后暂停读取和学习选词习惯，基础词表和「我的词语」仍可用。",24,0,Face::Detail);
   divider(0);
-  next(12); label(121,L"语音快捷键",0,-135); button(HotkeyButton,L"修改快捷键(&K)",-120,120);
-  next(1); Add(L"STATIC",actions_.hotkey_label?actions_.hotkey_label().c_str():L"",HotkeyValue,page,0,row,0,24,SS_OWNERDRAW);
-  next(20); label(103,L"空格选词，Enter 保留原始输入，单按 Shift 切换中英文。\n方向键编辑拼音，Ctrl + Delete 遗忘选中的学习候选。",0,0,Face::Detail);
+  next(10); label(121,L"语音快捷键",0,-135); button(HotkeyButton,L"修改快捷键(&K)",-120,120);
+  next(1); Add(L"STATIC",actions_.hotkey_label?actions_.hotkey_label().c_str():L"",HotkeyValue,page,0,row,0,26,SS_OWNERDRAW);
+  next(10); label(103,L"空格选词，Enter 保留原始输入，单按 Shift 切换中英文。\n方向键编辑拼音，Ctrl + Delete 遗忘选中的学习候选。",0,0,Face::Detail);
 
   page=1;
-  next(22); button(RecentReview,L"最近七天(&R)",-116,116);
+  next(16); button(RecentReview,L"最近七天(&R)",-116,116);
   label(104,L"搜索词语或输入码(&F)",0,-126);
   next(6); edit(Query,0,0,28);
-  next(8); Add(L"LISTBOX",L"",Terms,page,0,row,0,116,WS_TABSTOP|WS_BORDER|WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT);
-  Add(L"STATIC",L"",TermsEmpty,page,0,row,0,116,WS_BORDER|SS_CENTER|SS_CENTERIMAGE,Face::Detail);
+  next(8); Add(L"LISTBOX",L"",Terms,page,0,row,0,124,WS_TABSTOP|WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS);
+  Add(L"STATIC",L"",TermsEmpty,page,0,row,0,124,SS_CENTER|SS_CENTERIMAGE,Face::Detail);
   next(7); label(Count,L"",0,-162,Face::Detail);
   button(Previous,L"上一页",-150,70); button(Next,L"下一页",-70,70);
   divider(0);
-  next(16); const int captions=row;
-  next(6); const int inputs=row;
+  next(12); const int captions=row;
+  next(5); const int inputs=row;
   row=captions; label(105,L"词语 / 常用语(&W)",0,-210);
   row=inputs; edit(Term,0,-210,28);
   row=captions; label(106,L"输入码(&C)",-198,95);
   row=inputs; edit(Code,-198,98,28); button(AutoCode,L"生成输入码",-91,91);
   SendMessageW(Field(hwnd_,Term),EM_SETLIMITTEXT,256,0); SendMessageW(Field(hwnd_,Code),EM_SETLIMITTEXT,256,0);
-  next(12); button(SaveTerm,L"保存词语",0,92);
-  button(NewTerm,L"新增",100,62); button(DeleteTerm,L"删除",170,62); button(Undo,L"撤销删除",240,85);
-  next(8); button(AddSpeechName,L"加入语音专名",0,126);
+  next(10); button(SaveTerm,L"保存词语",0,90);
+  button(NewTerm,L"新增",98,58); button(DeleteTerm,L"删除",164,58); button(Undo,L"撤销删除",230,82);
+  button(AddSpeechName,L"加入语音专名",320,114);
   next(10); label(107,L"输入码使用小写英文字母。手动保存的词语在 365 天未使用后清理。",0,0,Face::Detail);
 
   page=2;
-  next(22); label(108,L"麦克风(&M)");
+  next(18); label(108,L"麦克风(&M)");
   next(6); combo(preference::Devices,0,-108); button(RefreshDevices,L"刷新设备",-98,98);
   divider(0);
-  next(16); label(109,L"停录与写入",0,0,Face::Section);
-  next(8); label(119,L"按 Enter 或再次按语音快捷键停录并校准，核对后再按 Enter 写入。停顿时会继续录音。单次上限 10 分钟，到时停录，等待你确认校准。");
-  next(8); label(110,L"校准时按 Enter 不会提前写入。按 Esc 取消本次语音，也可以在预览中编辑、恢复识别原文或复制。",0,0,Face::Detail);
+  next(14); label(109,L"停录与写入",0,0,Face::Section);
+  next(8); auto direct=Add(L"BUTTON",L"停录校准后直接写入正文（免二次按 Enter 确认）",DirectCommit,page,0,row,0,26,WS_TABSTOP|BS_AUTOCHECKBOX);
+  SendMessageW(direct,BM_SETCHECK,preferences_.direct_commit?BST_CHECKED:BST_UNCHECKED,0);
+  next(6); label(119,L"默认按 Enter 或语音快捷键停录并校准，核对后再按 Enter 写入。停顿时继续录音，单次上限 10 分钟。");
+  next(6); label(110,L"开启直接写入后，识别完整时停录即自动上屏；若存在未识别占位符或写入异常，仍保留浮层核对。",0,0,Face::Detail);
   divider(1);
-  next(16); label(122,L"本地识别",0,0,Face::Section);
-  next(8); label(ChineseOnly,L"录音由你启动，音频只在本机内存中处理。停录后自动使用本地智能纠错，核对预览后再确认写入。",0,0,Face::Detail);
-  next(12); button(Retry,L"重新准备语音模型",0,158);
+  next(14); label(122,L"本地识别",0,0,Face::Section);
+  next(6); label(ChineseOnly,L"录音由你启动，音频只在本机内存中处理。可随时在预览中编辑、恢复识别原文或复制。",0,0,Face::Detail);
+  next(10); button(Retry,L"重新准备语音模型",0,158);
 
   page=3;
   next(22); label(123,L"语音试用",0,0,Face::Section);
@@ -259,28 +257,30 @@ void PreferencesWindow::BuildForm(const ModelSettings& models) {
   next(10); button(CopyDiagnostics,L"复制诊断信息",0,124); button(Guide,L"已了解使用方法",134,138);
 
   page=4;
-  next(22); label(112,L"识别模型(&R)");
-  next(6); auto choices=combo(ModelChoice,0,0);
+  next(12); label(112,L"识别模型(&R)");
+  next(4); auto choices=combo(ModelChoice,0,0);
   for(auto model:{SpeechModel::Qwen3,SpeechModel::SenseVoice,SpeechModel::Whisper})
     SendMessageW(choices,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(SpeechModelLabel(model)));
   if(models.model==SpeechModel::ChineseLegacy)
     SendMessageW(choices,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(SpeechModelLabel(models.model)));
   SendMessageW(choices,CB_SETCURSEL,static_cast<int>(models.model),0);
-  next(7); label(ModelDescription,L"",0,0,Face::Detail);
-  next(10); edit(ModelState,0,0,61,true);
-  next(10); button(ModelUse,L"启用所选模型(&A)",0,149,BS_DEFPUSHBUTTON); button(ModelCancel,L"取消任务",159,91);
+  next(5); label(ModelDescription,L"",0,0,Face::Detail);
+  next(6); edit(ModelState,0,0,50,true);
+  next(8); button(ModelUse,L"启用所选模型(&A)",0,149,BS_DEFPUSHBUTTON); button(ModelCancel,L"取消任务",159,91);
   divider(0);
-  next(12); auto preload=button(ModelPreload,L"切换到轻音时预加载语音模型",0,0,BS_AUTOCHECKBOX);
+  next(6); auto preload=Add(L"BUTTON",L"切换到轻音时预加载语音模型",ModelPreload,page,0,row,0,26,WS_TABSTOP|BS_AUTOCHECKBOX);
   SendMessageW(preload,BM_SETCHECK,actions_.preload_on_activate?BST_CHECKED:BST_UNCHECKED,0);
   const auto idle_label=L"闲置 "+std::to_wstring(ModelSettings::kDefaultIdleMinutes)+L" 分钟后释放模型";
-  next(4); auto idle=button(ModelIdle,idle_label.c_str(),0,0,BS_AUTOCHECKBOX);
+  next(2); auto idle=Add(L"BUTTON",idle_label.c_str(),ModelIdle,page,0,row,0,26,WS_TABSTOP|BS_AUTOCHECKBOX);
   SendMessageW(idle,BM_SETCHECK,models.idle_minutes?BST_CHECKED:BST_UNCHECKED,0);
-  next(12); label(113,L"常用专名(&H)");
-  next(6); auto hints=edit(ModelHints,0,0,28); displayed_model_hints_=NormalizeSpeechHints(models.hotwords);
+  next(2); auto polish=Add(L"BUTTON",L"启用本地智能纠错（4B，自动整理改口与同音错字）",ModelPolish,page,0,row,0,26,WS_TABSTOP|BS_AUTOCHECKBOX);
+  SendMessageW(polish,BM_SETCHECK,models.smart_correction?BST_CHECKED:BST_UNCHECKED,0);
+  next(6); label(113,L"常用专名(&H)");
+  next(4); auto hints=edit(ModelHints,0,0,28); displayed_model_hints_=NormalizeSpeechHints(models.hotwords);
   SetWindowTextW(hints,Utf8ToWide(displayed_model_hints_).c_str());
   SendMessageW(hints,EM_SETLIMITTEXT,2048,0);
-  next(6); label(129,L"用于 Qwen3 识别和本地纠错。用逗号分隔，可留空。",0,0,Face::Detail);
-  next(14); button(ModelLocal,L"使用已有文件…",0,142); button(ModelDefault,L"恢复推荐模型",152,126);
+  next(4); label(129,L"用于 Qwen3 识别和本地纠错。用逗号分隔，可留空。",0,0,Face::Detail);
+  next(8); button(ModelLocal,L"使用已有文件…",0,142); button(ModelDefault,L"恢复推荐模型",152,126);
 
   page=5;
   next(22); label(115,L"备份词语与设置",0,0,Face::Section);
@@ -311,6 +311,7 @@ void PreferencesWindow::UpdateAppearance() {
   for(int id:{Query,Term,Code,ModelHints}) SendMessageW(Field(hwnd_,id),EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(UiPx(6,dpi_),UiPx(6,dpi_)));
   for(auto font:previous) if(font) DeleteObject(font);
   SendMessageW(Field(hwnd_,Navigation),LB_SETITEMHEIGHT,0,UiPx(NavigationHeight,dpi_));
+  SendMessageW(Field(hwnd_,Terms),LB_SETITEMHEIGHT,0,UiPx(28,dpi_));
   const auto ink=colors_.text;
   const bool light_mark=GetRValue(ink)*299+GetGValue(ink)*587+GetBValue(ink)*114>128000;
   HICON mark=LoadProductIcon(GetModuleHandleW(nullptr),light_mark?IDI_SOUND_CORE_DARK:IDI_SOUND_CORE_LIGHT,UiPx(28,dpi_));
@@ -494,6 +495,7 @@ void PreferencesWindow::Scroll(int position) {
                          SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOCOPYBITS);
   }
   if(!batch || !EndDeferWindowPos(batch)) LayoutForm();
+  InvalidateRect(pane_,nullptr,TRUE);
 }
 
 void PreferencesWindow::RevealFocus() {
@@ -574,7 +576,7 @@ LRESULT PreferencesWindow::DrawItem(const DRAWITEMSTRUCT& item) {
     UiFill(dc,bounds,colors_.background);
     RECT row=bounds; InflateRect(&row,-UiPx(2,dpi_),-UiPx(2,dpi_));
     const auto fill=selected?colors_.selected:colors_.hover;
-    if(selected || hovered) RoundFill(dc,row,UiPx(12,dpi_),fill,fill);
+    if(selected || hovered) RoundFill(dc,row,UiPx(12,dpi_),fill,fill,dpi_,colors_.background);
     RECT icon=row; icon.left+=UiPx(13,dpi_); icon.right=icon.left+UiPx(21,dpi_);
     SetTextColor(dc,highlighted?colors_.selected_text:colors_.secondary);
     SelectObject(dc,icons_);
@@ -582,76 +584,175 @@ LRESULT PreferencesWindow::DrawItem(const DRAWITEMSTRUCT& item) {
     RECT text=row; text.left=icon.right+UiPx(12,dpi_);
     SelectObject(dc,font_); SetTextColor(dc,highlighted?colors_.selected_text:colors_.text);
     DrawTextW(dc,entry.title,-1,&text,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
-    if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) { InflateRect(&row,-2,-2); DrawFocusRect(dc,&row); }
+    if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) {
+      RECT focus_r=row; InflateRect(&focus_r,-1,-1);
+      UiDrawFocusRing(dc,focus_r,6.0f,dpi_,colors_);
+    }
+  } else if(item.CtlID==Terms && item.itemID<entries_.size()) {
+    const auto& entry=entries_[item.itemID];
+    const bool selected=(item.itemState&ODS_SELECTED)!=0;
+    const COLORREF win_bg=GetSysColor(COLOR_WINDOW);
+    UiFill(dc,bounds,win_bg);
+    RECT row=bounds; InflateRect(&row,-UiPx(3,dpi_),-UiPx(1,dpi_));
+    if(selected) {
+      RoundFill(dc,row,UiPx(10,dpi_),colors_.selected,colors_.selected,dpi_,win_bg);
+    }
+    const auto word=Utf8ToWide(entry.text);
+    const auto code=Utf8ToWide(entry.pinyin);
+    SelectObject(dc,meta_);
+    SIZE code_sz{};
+    GetTextExtentPoint32W(dc,code.c_str(),static_cast<int>(code.size()),&code_sz);
+    const int pad_x=UiPx(10,dpi_);
+    const int code_w=std::min(static_cast<int>(code_sz.cx)+UiPx(8,dpi_),std::max(UiPx(60,dpi_),static_cast<int>((row.right-row.left)/2)));
+    RECT word_r{row.left+pad_x,row.top,std::max(row.left+pad_x,row.right-pad_x-code_w-UiPx(8,dpi_)),row.bottom};
+    RECT code_r{row.right-pad_x-code_w,row.top,row.right-pad_x,row.bottom};
+    SelectObject(dc,font_);
+    SetTextColor(dc,selected?colors_.selected_text:colors_.text);
+    DrawTextW(dc,word.c_str(),-1,&word_r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+    SelectObject(dc,meta_);
+    SetTextColor(dc,selected?colors_.selected_text:colors_.secondary);
+    DrawTextW(dc,code.c_str(),-1,&code_r,DT_SINGLELINE|DT_VCENTER|DT_RIGHT|DT_END_ELLIPSIS|DT_NOPREFIX);
+    if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) {
+      RECT focus_r=row; InflateRect(&focus_r,-1,-1);
+      UiDrawFocusRing(dc,focus_r,5.0f,dpi_,colors_);
+    }
   } else if(item.CtlID==BrandMark) {
     UiFill(dc,bounds,colors_.background);
     if(mark_) DrawIconEx(dc,bounds.left,bounds.top,mark_,bounds.right-bounds.left,bounds.bottom-bounds.top,0,nullptr,DI_NORMAL);
   } else if(item.CtlID==Skin && item.itemID<3) {
     const auto skin=static_cast<UiSkin>(item.itemID); const auto swatch=UiPalette(skin);
     const bool selected=(item.itemState&ODS_SELECTED)!=0;
-    UiFill(dc,bounds,GetSysColor(selected?COLOR_HIGHLIGHT:COLOR_WINDOW));
+    const bool combo_edit=(item.itemState&ODS_COMBOBOXEDIT)!=0;
+    const COLORREF bg=selected && !combo_edit ? (colors_.high_contrast?GetSysColor(COLOR_HIGHLIGHT):colors_.selected) : GetSysColor(COLOR_WINDOW);
+    UiFill(dc,bounds,bg);
     RECT text=bounds; text.left+=UiPx(8,dpi_);
     if(!colors_.high_contrast) {
-      const int size=UiPx(14,dpi_),y=(bounds.top+bounds.bottom-size)/2;
-      const RECT sample{text.left,y,text.left+size,y+size};
-      RoundFill(dc,sample,UiPx(5,dpi_),swatch.background,swatch.border);
-      UiFill(dc,{sample.left+UiPx(3,dpi_),y+size/2,sample.right-UiPx(3,dpi_),y+size/2+UiPx(2,dpi_)},swatch.accent);
-      text.left=sample.right+UiPx(7,dpi_);
+      const int size=UiPx(14,dpi_), y=(bounds.top+bounds.bottom-size)/2;
+      UiOffscreen dot(dc,size,size);
+      if(dot.valid()) {
+        UiFill(dot.dc(),{0,0,size,size},bg);
+        GdiFlush();
+        auto c=dot.canvas();
+        const float fsz=static_cast<float>(size), half=fsz*0.5f;
+        c.FillRoundRect(0.5f,0.5f,fsz-0.5f,fsz-0.5f,half-0.5f,swatch.background,true,swatch.border,std::max(1.0f,UiPxF(1.0f,dpi_)));
+        c.FillCircle(half,half,fsz*0.24f,swatch.accent);
+        dot.Commit(text.left,y);
+      } else {
+        const RECT sample{text.left,y,text.left+size,y+size};
+        RoundFill(dc,sample,UiPx(14,dpi_),swatch.background,swatch.border,dpi_,bg);
+      }
+      text.left+=size+UiPx(7,dpi_);
     }
-    SetTextColor(dc,selected?GetSysColor(COLOR_HIGHLIGHTTEXT):colors_.text); SelectObject(dc,font_);
+    const COLORREF ink=selected && !combo_edit ? (colors_.high_contrast?GetSysColor(COLOR_HIGHLIGHTTEXT):colors_.selected_text) : colors_.text;
+    SetTextColor(dc,ink); SelectObject(dc,font_);
     DrawTextW(dc,SkinLabel(skin),-1,&text,DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
-    if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) DrawFocusRect(dc,&bounds);
+    if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT) && colors_.high_contrast)
+      DrawFocusRect(dc,&bounds);
   } else if(item.CtlID==HotkeyValue) {
-    UiFill(dc,bounds,GetSysColor(COLOR_WINDOW));
-    SelectObject(dc,font_); SetTextColor(dc,colors_.text);
-    const auto shortcut=Text(HotkeyValue);
-    int x=bounds.left;
-    for(size_t start=0;start<shortcut.size();) {
-      const auto end=shortcut.find(L" + ",start);
-      const auto key=shortcut.substr(start,end==std::wstring::npos?end:end-start);
-      SIZE size{}; GetTextExtentPoint32W(dc,key.c_str(),static_cast<int>(key.size()),&size);
-      RECT cap{x,bounds.top+UiPx(1,dpi_),std::min(bounds.right,x+size.cx+UiPx(14,dpi_)),bounds.bottom-UiPx(1,dpi_)};
-      if(cap.right<=cap.left) break;
-      RoundFill(dc,cap,UiPx(7,dpi_),colors_.background,colors_.high_contrast?colors_.border:colors_.rule);
-      DrawTextW(dc,key.c_str(),-1,&cap,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-      if(end==std::wstring::npos) break;
-      RECT plus{cap.right,bounds.top,cap.right+UiPx(16,dpi_),bounds.bottom};
-      DrawTextW(dc,L"+",1,&plus,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
-      x=plus.right; start=end+3;
-    }
+    UiDrawKeycaps(dc,bounds,font_,dpi_,colors_,Text(HotkeyValue),GetSysColor(COLOR_WINDOW));
   } else if(item.CtlID==SkinPreview) {
     const int choice=static_cast<int>(SendMessageW(Field(hwnd_,Skin),CB_GETCURSEL,0,0));
     const auto skin=static_cast<UiSkin>(std::clamp(choice,0,2));
     const auto palette=UiPalette(skin);
-    UiFill(dc,bounds,GetSysColor(COLOR_WINDOW));
-    const COLORREF backdrop=palette.high_contrast?palette.background:palette.hover;
-    RoundFill(dc,bounds,UiPx(16,dpi_),backdrop,palette.high_contrast?palette.border:backdrop);
-    RECT legend=bounds; legend.right-=UiPx(15,dpi_); legend.top+=UiPx(10,dpi_);
-    SelectObject(dc,meta_); SetTextColor(dc,palette.secondary);
-    DrawTextW(dc,L"候选预览",-1,&legend,DT_RIGHT|DT_SINGLELINE|DT_NOPREFIX);
+    const int w_total=bounds.right-bounds.left, h_total=bounds.bottom-bounds.top;
+    UiOffscreen stage(dc,w_total,h_total);
+    HDC tdc=stage.valid()?stage.dc():dc;
+    auto canvas=stage.canvas();
+    const RECT local{0,0,w_total,h_total};
+    const COLORREF win_bg=GetSysColor(COLOR_WINDOW);
+    UiFill(tdc,local,win_bg);
+    const COLORREF backdrop=palette.high_contrast?palette.background:
+        (skin==UiSkin::DeepSpace?RGB(26,38,48):skin==UiSkin::Daylight?RGB(238,243,249):RGB(224,232,238));
+    if(stage.valid()) {
+      GdiFlush();
+      canvas.FillRoundRect(0.0f,0.0f,static_cast<float>(w_total),static_cast<float>(h_total),
+                           UiPxF(10.0f,dpi_),backdrop,palette.high_contrast,palette.border,1.0f);
+    }
+    SetBkMode(tdc,TRANSPARENT);
+    RECT legend{UiPx(14,dpi_),UiPx(8,dpi_),w_total-UiPx(14,dpi_),UiPx(24,dpi_)};
+    SelectObject(tdc,meta_); SetTextColor(tdc,palette.secondary);
+    DrawTextW(tdc,L"语音与候选预览",-1,&legend,DT_RIGHT|DT_SINGLELINE|DT_NOPREFIX);
+
+    // Mini voice confirmation overlay preview (top half)
+    const int inset_x=UiPx(16,dpi_);
+    const int voice_w=std::min(UiPx(310,dpi_),std::max(UiPx(180,dpi_),w_total-inset_x*2-UiPx(86,dpi_)));
+    const int voice_h=UiPx(54,dpi_), voice_x=inset_x, voice_y=UiPx(9,dpi_);
+    if(stage.valid()) {
+      GdiFlush();
+      canvas.FillRoundRect(static_cast<float>(voice_x),static_cast<float>(voice_y),
+                           static_cast<float>(voice_x+voice_w),static_cast<float>(voice_y+voice_h),
+                           UiPxF(static_cast<float>(palette.radius),dpi_),palette.background,
+                           palette.outlined,palette.border,std::max(1.0f,UiPxF(1.0f,dpi_)));
+      if(skin==UiSkin::Daylight) {
+        canvas.FillRoundRect(static_cast<float>(voice_x+UiPx(9,dpi_)),static_cast<float>(voice_y+UiPx(5,dpi_)),
+                             static_cast<float>(voice_x+UiPx(25,dpi_)),static_cast<float>(voice_y+UiPx(21,dpi_)),
+                             UiPxF(5.0f,dpi_),palette.icon_background);
+      }
+      const float stroke=std::max(1.2f,UiPxF(1.4f,dpi_));
+      const float cx=static_cast<float>(voice_x+UiPx(12,dpi_)), cy=static_cast<float>(voice_y+UiPx(8,dpi_));
+      canvas.DrawLine(cx+UiPxF(1.5f,dpi_),cy+UiPxF(5.0f,dpi_),cx+UiPxF(4.0f,dpi_),cy+UiPxF(7.6f,dpi_),stroke,palette.accent);
+      canvas.DrawLine(cx+UiPxF(4.0f,dpi_),cy+UiPxF(7.6f,dpi_),cx+UiPxF(9.0f,dpi_),cy+UiPxF(2.2f,dpi_),stroke,palette.accent);
+      const float dr=UiPxF(2.3f,dpi_);
+      const float dx=static_cast<float>(voice_x+voice_w-UiPx(14,dpi_)), dy=static_cast<float>(voice_y+UiPx(13,dpi_));
+      if(skin==UiSkin::Titanium) canvas.FillRoundRect(dx-dr,dy-dr,dx+dr,dy+dr,UiPxF(1.0f,dpi_),palette.accent);
+      else canvas.FillCircle(dx,dy,dr,palette.accent);
+      if(skin==UiSkin::Titanium) {
+        canvas.FillRoundRect(static_cast<float>(voice_x+UiPx(12,dpi_)),static_cast<float>(voice_y+UiPx(24,dpi_)),
+                             static_cast<float>(voice_x+voice_w-UiPx(12,dpi_)),static_cast<float>(voice_y+UiPx(25,dpi_)),
+                             0.0f,palette.rule);
+      }
+    }
+    SelectObject(tdc,meta_); SetTextColor(tdc,palette.secondary);
+    RECT vhead{voice_x+UiPx(29,dpi_),voice_y+UiPx(4,dpi_),voice_x+voice_w-UiPx(24,dpi_),voice_y+UiPx(22,dpi_)};
+    DrawTextW(tdc,L"待确认",-1,&vhead,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+    SelectObject(tdc,font_); SetTextColor(tdc,palette.text);
+    RECT vbody{voice_x+UiPx(12,dpi_),voice_y+UiPx(27,dpi_),voice_x+voice_w-UiPx(12,dpi_),voice_y+voice_h-UiPx(4,dpi_)};
+    DrawTextW(tdc,L"明天下午三点讨论方案。",-1,&vbody,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+
+    // Candidate strip preview (bottom half)
     static const std::vector<std::string> words={"轻音","清音","轻吟","清吟","青音"};
-    const int width=bounds.right-bounds.left, gutter=UiPx(6,dpi_), menu=UiPx(52,dpi_);
-    const int available=std::max(1,width-UiPx(24,dpi_)-menu-2*gutter);
+    const int gutter=UiPx(6,dpi_), menu=UiPx(52,dpi_);
+    const int available=std::max(1,w_total-UiPx(32,dpi_)-menu-2*gutter);
     const int item_width=std::min(UiPx(64,dpi_),available);
     const int count=std::min(static_cast<int>(words.size()),available/item_width);
-    const int h=UiPx(40,dpi_), w=2*gutter+menu+count*item_width;
-    const int x=bounds.left+std::min(UiPx(18,dpi_),(width-w)/2), y=bounds.bottom-UiPx(15,dpi_)-h;
-    RECT composing{x,y-UiPx(31,dpi_),x+w,y-UiPx(5,dpi_)};
-    SelectObject(dc,font_); SetTextColor(dc,palette.text);
+    const int ch=UiPx(40,dpi_), cw=2*gutter+menu+count*item_width;
+    const int cx=inset_x, cy=h_total-UiPx(8,dpi_)-ch;
+    RECT composing{cx,cy-UiPx(19,dpi_),cx+cw,cy-UiPx(2,dpi_)};
+    SelectObject(tdc,meta_); SetTextColor(tdc,palette.text);
     constexpr wchar_t pinyin[]=L"qingyin";
-    DrawTextW(dc,pinyin,-1,&composing,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
-    SIZE word{}; GetTextExtentPoint32W(dc,pinyin,static_cast<int>(std::size(pinyin)-1),&word);
-    UiFill(dc,{x,y-UiPx(7,dpi_),x+word.cx,y-UiPx(7,dpi_)+1},palette.accent);
+    DrawTextW(tdc,pinyin,-1,&composing,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+    SIZE word{}; GetTextExtentPoint32W(tdc,pinyin,static_cast<int>(std::size(pinyin)-1),&word);
+    UiFill(tdc,{cx,cy-UiPx(3,dpi_),cx+word.cx,cy-UiPx(3,dpi_)+1},palette.accent);
     std::vector<RECT> items;
     for(int i=0;i<count;++i) {
       const int left=gutter+i*item_width;
-      items.push_back({left,gutter,left+item_width,h-gutter});
+      items.push_back({left,gutter,left+item_width,ch-gutter});
     }
-    // The popup normally gets its radius from its HWND. Clip its shared painter
-    // to the same outline here, without creating an input window or taking focus.
-    BeginPath(dc); RoundRect(dc,x,y,x+w,y+h,UiPx(palette.radius*2,dpi_),UiPx(palette.radius*2,dpi_)); EndPath(dc);
-    SelectClipPath(dc,RGN_AND); OffsetViewportOrgEx(dc,x,y,nullptr);
-    PaintCandidateStrip(dc,{0,0,w,h},skin,dpi_,items,words,0,-1);
+    UiOffscreen strip(tdc,cw,ch);
+    if(strip.valid()) {
+      auto strip_canvas=strip.canvas();
+      // Pass dwm_chrome=true so PaintCandidateStrip omits the inner border and
+      // dst_canvas strokes the outer anti-aliased border once at exact alignment.
+      PaintCandidateStrip(strip.dc(),{0,0,cw,ch},skin,dpi_,items,words,0,-1,&strip_canvas,true);
+      // Composite rounded candidate strip onto stage
+      GdiFlush();
+      const float r=UiPxF(static_cast<float>(palette.radius),dpi_);
+      const float bw=std::max(1.0f,UiPxF(1.0f,dpi_));
+      auto dst_canvas=stage.canvas();
+      if(stage.valid()) {
+        BeginPath(tdc); RoundRect(tdc,cx,cy,cx+cw,cy+ch,UiPx(palette.radius*2,dpi_),UiPx(palette.radius*2,dpi_)); EndPath(tdc);
+        SelectClipPath(tdc,RGN_AND);
+        strip.Commit(cx,cy);
+        SelectClipRgn(tdc,nullptr);
+        GdiFlush();
+        if(palette.outlined) {
+          dst_canvas.StrokeRoundRect(static_cast<float>(cx)+bw*0.5f,static_cast<float>(cy)+bw*0.5f,
+                                     static_cast<float>(cx+cw)-bw*0.5f,static_cast<float>(cy+ch)-bw*0.5f,
+                                     r,bw,palette.border);
+        }
+      }
+    }
+    if(stage.valid()) stage.Commit(bounds.left,bounds.top);
   } else if(item.CtlID>=200 && item.CtlID<224) {
     UiFill(dc,bounds,colors_.high_contrast?colors_.rule:colors_.hover);
   } else if(item.CtlType==ODT_STATIC) {
@@ -670,29 +771,40 @@ LRESULT PreferencesWindow::DrawButton(const NMCUSTOMDRAW& item) {
   if(item.dwDrawStage!=CDDS_PREPAINT) return CDRF_DODEFAULT;
   const int id=static_cast<int>(item.hdr.idFrom);
   HWND button=item.hdr.hwndFrom;
+  const bool checkbox=id==Learning || id==DirectCommit || id==ModelPreload || id==ModelIdle || id==ModelPolish;
   const bool primary=id==SaveOptions || id==SaveTerm || id==ModelUse || id==PracticeToggle || id==DataBackup;
   const bool accented=primary && !colors_.high_contrast && IsWindowEnabled(button);
-  const bool mnemonic=id==SaveOptions || id==ModelUse || id==Learning || id==HotkeyButton;
+  const bool custom_check=checkbox && !colors_.high_contrast;
+  const bool custom_secondary=!checkbox && !accented && !colors_.high_contrast;
+  const bool mnemonic=id==SaveOptions || id==ModelUse || id==Learning || id==HotkeyButton || id==RecentReview;
   const bool show_keys=ShowAccessKeys();
-  if(!accented && (!mnemonic || show_keys)) return CDRF_DODEFAULT;
+  if(!accented && !custom_check && !custom_secondary && (!mnemonic || show_keys)) return CDRF_DODEFAULT;
   HDC dc=item.hdc; const int saved=SaveDC(dc);
-  UiFill(dc,item.rc,GetSysColor(COLOR_WINDOW));
-  RECT text=item.rc;
-  COLORREF ink=IsWindowEnabled(button)?GetSysColor(COLOR_BTNTEXT):GetSysColor(COLOR_GRAYTEXT);
-  if(accented) {
-    const bool pressed=(item.uItemState&CDIS_SELECTED)!=0, hot=(item.uItemState&CDIS_HOT)!=0;
-    const auto fill=pressed?colors_.text:hot?colors_.selected_text:colors_.accent;
-    RoundFill(dc,item.rc,UiPx(10,dpi_),fill,fill); ink=RGB(255,255,255);
-  } else {
-    DrawSystemButtonFace(item,id==Learning,dpi_,text);
-    if(id==Learning && IsWindowEnabled(button)) ink=colors_.text;
-  }
-  SetBkMode(dc,TRANSPARENT); SetTextColor(dc,ink); SelectObject(dc,font_);
+  const COLORREF win_bg=GetSysColor(COLOR_WINDOW);
   const auto state=SendMessageW(button,WM_QUERYUISTATE,0,0);
-  const auto caption=DisplayCaption(Text(id),show_keys);
-  const UINT align=id==Learning?DT_LEFT:DT_CENTER;
-  DrawTextW(dc,caption.c_str(),-1,&text,DT_SINGLELINE|align|DT_VCENTER|(show_keys?0:DT_HIDEPREFIX));
-  if(GetFocus()==button && !(state&UISF_HIDEFOCUS)) { InflateRect(&text,-UiPx(4,dpi_),-UiPx(4,dpi_)); DrawFocusRect(dc,&text); }
+  const bool focused=GetFocus()==button && !(state&UISF_HIDEFOCUS);
+  const bool pressed=(item.uItemState&CDIS_SELECTED)!=0, hot=(item.uItemState&CDIS_HOT)!=0;
+  if(accented) {
+    UiDrawPrimaryButton(dc,item.rc,font_,dpi_,colors_,Text(id),hot,pressed,focused,show_keys,win_bg);
+  } else if(custom_check) {
+    const bool checked=SendMessageW(button,BM_GETCHECK,0,0)==BST_CHECKED;
+    UiDrawTealCheckbox(dc,item.rc,font_,dpi_,colors_,Text(id),checked,IsWindowEnabled(button)!=FALSE,
+                       hot,pressed,focused,show_keys,win_bg);
+  } else if(custom_secondary) {
+    UiDrawSecondaryButton(dc,item.rc,font_,dpi_,colors_,Text(id),IsWindowEnabled(button)!=FALSE,
+                          hot,pressed,focused,show_keys,win_bg);
+  } else {
+    UiFill(dc,item.rc,win_bg);
+    RECT text=item.rc;
+    COLORREF ink=IsWindowEnabled(button)?GetSysColor(COLOR_BTNTEXT):GetSysColor(COLOR_GRAYTEXT);
+    DrawSystemButtonFace(item,checkbox,dpi_,text);
+    if(checkbox && IsWindowEnabled(button)) ink=colors_.text;
+    SetBkMode(dc,TRANSPARENT); SetTextColor(dc,ink); SelectObject(dc,font_);
+    const auto caption=DisplayCaption(Text(id),show_keys);
+    const UINT align=checkbox?DT_LEFT:DT_CENTER;
+    DrawTextW(dc,caption.c_str(),-1,&text,DT_SINGLELINE|align|DT_VCENTER|(show_keys?0:DT_HIDEPREFIX));
+    if(focused) { InflateRect(&text,-UiPx(4,dpi_),-UiPx(4,dpi_)); DrawFocusRect(dc,&text); }
+  }
   RestoreDC(dc,saved);
   return CDRF_SKIPDEFAULT;
 }
@@ -730,6 +842,23 @@ bool PreferencesWindow::Translate(MSG* message) {
 }
 
 LRESULT CALLBACK PreferencesWindow::PaneProc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
+  if(message==WM_PAINT) {
+    PAINTSTRUCT ps{}; HDC dc=BeginPaint(hwnd,&ps);
+    FillRect(dc,&ps.rcPaint,GetSysColorBrush(COLOR_WINDOW));
+    const auto colors=UiPalette(UiSkin::Titanium);
+    HBRUSH border=CreateSolidBrush(colors.rule);
+    for(int id:{Terms,TermsEmpty,ModelState,PracticeText,Diagnostics}) {
+      HWND child=GetDlgItem(hwnd,id);
+      if(!child || !IsWindowVisible(child)) continue;
+      RECT r{}; GetWindowRect(child,&r);
+      MapWindowPoints(nullptr,hwnd,reinterpret_cast<POINT*>(&r),2);
+      InflateRect(&r,1,1);
+      FrameRect(dc,&r,border);
+    }
+    DeleteObject(border);
+    EndPaint(hwnd,&ps);
+    return 0;
+  }
   switch(message) {
     case WM_COMMAND: case WM_NOTIFY: case WM_DRAWITEM: case WM_MEASUREITEM: case WM_NEXTDLGCTL:
     case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: case WM_CTLCOLORBTN: case WM_CTLCOLORLISTBOX:
@@ -784,8 +913,8 @@ LRESULT CALLBACK PreferencesWindow::Proc(HWND hwnd,UINT message,WPARAM wp,LPARAM
     case WM_COMMAND: self->Command(LOWORD(wp),HIWORD(wp)); return 0;
     case WM_MEASUREITEM: {
       auto* item=reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
-      if(item->CtlID==Skin || item->CtlID==Navigation) {
-        item->itemHeight=UiPx(item->CtlID==Skin?26:NavigationHeight,self->dpi_); return TRUE;
+      if(item->CtlID==Skin || item->CtlID==Navigation || item->CtlID==Terms) {
+        item->itemHeight=UiPx(item->CtlID==Skin?26:item->CtlID==Terms?28:NavigationHeight,self->dpi_); return TRUE;
       }
       break;
     }

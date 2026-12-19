@@ -33,6 +33,7 @@ struct PreferencesActions {
   std::function<bool()> review_failed;
   std::function<ModelSettings()> models;
   std::function<bool(bool)> save_model_idle_release;
+  std::function<bool(bool)> save_smart_correction;
   bool preload_on_activate = true;
   std::function<bool(bool)> save_preload_on_activate;
   std::function<std::wstring(SpeechModel)> model_status;
@@ -129,6 +130,7 @@ class PreviewEditor {
   HWND hwnd_=nullptr,edit_=nullptr,status_=nullptr,restore_=nullptr,copy_=nullptr,save_=nullptr;
   HFONT font_=nullptr;
   UINT dpi_=96;
+  UINT font_dpi_=0;
   std::string original_;
   bool restored_=false;
   std::function<void(std::string)> on_save_;

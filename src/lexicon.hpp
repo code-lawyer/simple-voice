@@ -42,7 +42,6 @@ class Lexicon {
   std::vector<Entry> Search(const std::string& query, int limit = 200, int offset = 0);
   int Count();
   int LegacyCount();
-  void ClearLegacy();
   bool ExportTerms(const std::wstring& file);
   ReviewState ReviewSettings(std::int64_t now=std::time(nullptr));
   void SetReviewEnabled(bool enabled);

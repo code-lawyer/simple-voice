@@ -1,11 +1,16 @@
 #include "inference_assets.hpp"
 #include "inference_backend.hpp"
 #include "inference_wire.hpp"
+#include "windows_paths.hpp"
+#include "utf8.hpp"
 #include <bcrypt.h>
 #include <dxgi.h>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <set>
+#include <sstream>
 #include <vector>
 
 namespace fs=std::filesystem;
@@ -31,10 +36,17 @@ unsigned Capacity() {
 }
 // Keep each read lock through model use. Do not trust a manifest beside the
 // downloaded files. ggml discovers plug-ins, so reject extra DLLs as well.
+// Large read-only weight files (>= 64 MiB) may reuse a user-private verification
+// stamp keyed by NTFS file identity (volume, file index, size, mtime) and the
+// compile-time SHA-256 digest; executable DLLs are always hashed on every start.
 class VerifiedFiles {
  public:
   ~VerifiedFiles() { for(auto handle:files_)CloseHandle(handle); }
-  template<size_t N> void Verify(const fs::path& root,const Resource (&resources)[N]) {
+  template<size_t N> void Verify(const fs::path& root,const Resource (&resources)[N],
+                                 const wchar_t* cache_name,bool allow_cache) {
+    const auto cache_path=CachePath(cache_name);
+    auto cache=allow_cache?LoadCache(cache_path):std::map<std::string,std::string>{};
+    bool cache_dirty=false;
     std::set<fs::path> allowed;
     for(const auto& file:resources) {
       auto path=root/file.name;
@@ -44,15 +56,68 @@ class VerifiedFiles {
       if(handle==INVALID_HANDLE_VALUE)throw std::runtime_error("file");
       files_.push_back(handle);
       BY_HANDLE_FILE_INFORMATION info{};
-      if(!GetFileInformationByHandle(handle,&info) || info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT ||
-         Digest(handle)!=file.sha)throw std::runtime_error("integrity");
+      if(!GetFileInformationByHandle(handle,&info) || (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+        throw std::runtime_error("integrity");
+      const uint64_t size=(static_cast<uint64_t>(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
+      const bool cacheable=size>=64ull*1024*1024 && _wcsicmp(path.extension().c_str(),L".dll")!=0;
+      const std::string stamp=cacheable?Stamp(path,info,file.sha):std::string{};
+      if(cacheable && allow_cache) {
+        const auto it=cache.find(file.name);
+        if(it!=cache.end() && it->second==stamp)continue;
+      }
+      if(Digest(handle)!=file.sha)throw std::runtime_error("integrity");
+      if(cacheable) {
+        cache[file.name]=stamp;
+        cache_dirty=true;
+      }
     }
     for(const auto& f:fs::directory_iterator(root))
       if(!_wcsicmp(f.path().extension().c_str(),L".dll") && !allowed.count(f.path()))
         throw std::runtime_error("unexpected-library");
+    if(cache_dirty && !cache_path.empty())SaveCache(cache_path,cache);
   }
  private:
   std::vector<HANDLE> files_;
+  static fs::path CachePath(const wchar_t* name) {
+    if(!name || !*name)return {};
+    const auto dir=VoiceUserDataDirectory();
+    if(dir.empty())return {};
+    return fs::path(dir)/name;
+  }
+  static std::string Stamp(const fs::path& path,const BY_HANDLE_FILE_INFORMATION& info,const char* sha) {
+    std::ostringstream out;
+    out<<info.dwVolumeSerialNumber<<'|'<<info.nFileIndexHigh<<':'<<info.nFileIndexLow<<'|'
+       <<info.nFileSizeHigh<<':'<<info.nFileSizeLow<<'|'
+       <<info.ftLastWriteTime.dwHighDateTime<<':'<<info.ftLastWriteTime.dwLowDateTime<<'|'
+       <<sha<<'|'<<WideToUtf8(path.wstring());
+    return out.str();
+  }
+  static std::map<std::string,std::string> LoadCache(const fs::path& path) {
+    std::map<std::string,std::string> entries;
+    if(path.empty())return entries;
+    std::ifstream in(path,std::ios::binary);
+    std::string line;
+    while(std::getline(in,line)) {
+      if(!line.empty() && line.back()=='\r')line.pop_back();
+      const auto tab=line.find('\t');
+      if(tab!=std::string::npos)entries[line.substr(0,tab)]=line.substr(tab+1);
+    }
+    return entries;
+  }
+  static void SaveCache(const fs::path& path,const std::map<std::string,std::string>& entries) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(),ec);
+    if(ec)return;
+    const auto temp=path.wstring()+L"."+std::to_wstring(GetCurrentProcessId())+L".tmp";
+    {
+      std::ofstream out(fs::path(temp),std::ios::binary|std::ios::trunc);
+      if(!out)return;
+      for(const auto& kv:entries) out<<kv.first<<'\t'<<kv.second<<'\n';
+      out.flush();
+      if(!out)return;
+    }
+    if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING))DeleteFileW(temp.c_str());
+  }
   static std::string Digest(HANDLE file) {
     std::vector<unsigned char> buffer(1024*1024);
     BCRYPT_ALG_HANDLE algorithm=nullptr;
@@ -95,7 +160,8 @@ int wmain(int argc,wchar_t** argv) {
        !AddDllDirectory(root.c_str()))return 3;
     SetEnvironmentVariableW(L"GGML_BACKEND_PATH",nullptr);
     VerifiedFiles files;
-    if(asr)files.Verify(root,asr_files);else files.Verify(root,polish_files);
+    if(asr)files.Verify(root,asr_files,L"inference-verify-asr.cache",wire!=nullptr);
+    else files.Verify(root,polish_files,L"inference-verify-polish.cache",wire!=nullptr);
     const std::string hints=wire?wire->hints:"";
     auto backend=asr?LoadSpeech(root,hints):LoadPolish(root,hints,wire?&wire->cancelled:nullptr);
     auto response=backend->Probe();
@@ -115,8 +181,8 @@ int wmain(int argc,wchar_t** argv) {
       // A stage name is safe to report. Never send exception text or paths.
       const std::string_view message(e.what());
       for(const char* reason:{"file","library","integrity","unexpected-library","no-discrete-device",
-                            "insufficient-memory","asr-init","asr-model","polish-model","polish-context",
-                            "probe-audio","probe-transcript","probe-content","slow-asr","slow-polish"}) {
+                            "insufficient-memory","asr-init","asr-model","asr-run","polish-model","polish-context",
+                            "polish-decode","probe","probe-audio","probe-transcript","probe-content","slow-asr","slow-polish"}) {
         if(message==reason) {std::memcpy(wire->payload,reason,message.size());wire->bytes=message.size();SetEvent(handle(argv[4]));break;}
       }
     }

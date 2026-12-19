@@ -255,7 +255,7 @@ void ReviewCollector::Run() {
     Input job;
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      if(segmenter && !ready_.wait_for(lock,std::chrono::minutes(1),[&]{return stopping_ || !pending_.empty();})) {
+      if(segmenter && !ready_.wait_for(lock,std::chrono::minutes(5),[&]{return stopping_ || !pending_.empty();})) {
         lock.unlock(); segmenter.reset(); continue;
       }
       ready_.wait(lock,[&]{return stopping_ || !pending_.empty();});
@@ -274,6 +274,7 @@ void ReviewCollector::Run() {
         words=ExtractReviewWords(*segmenter,job.source,text.written,text.recognized,text.draft,job.short_retry,text.preview);
       }
       if(!StoreWhenAvailable(job,words)) { failed_=true; return; }
+      failed_=false;
     } catch(...) {
       failed_=true;
       std::lock_guard<std::mutex> lock(mutex_);

@@ -38,6 +38,7 @@ struct InputPreferences {
   std::wstring microphone; // Empty follows the system default.
   bool guide_dismissed = false;
   bool chinese_only = false;
+  bool direct_commit = false; // Optional: commit immediately after finalize when clean.
 };
 InputPreferences LoadInputPreferences(const std::wstring& path);
 bool SaveInputPreferences(const std::wstring& path, const InputPreferences& preferences);

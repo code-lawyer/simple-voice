@@ -12,10 +12,14 @@
 
 #include <string>
 #include <algorithm>
+#include <atomic>
+#include <vector>
 
 class ConfirmBox {
  public:
   using Hook = LRESULT (*)(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, void* self);
+  using ActionHandler = void (*)(void* user, int action);
+  enum Action { ActionEdit = 0, ActionCopy = 1, ActionRestore = 2 };
 
   ~ConfirmBox();
   bool Create(HINSTANCE instance, Hook hook, void* self);
@@ -26,21 +30,40 @@ class ConfirmBox {
   void SetSkin(UiSkin skin);
   void SetActivity(std::wstring activity);
   void SetRecordingProgress(int seconds);
+  void SetAudioLevel(int level);
+  void SetCanRestore(bool can_restore);
+  void ShowNotice(std::wstring notice, ULONGLONG duration_ms = 1600);
+  void SetActionHandler(ActionHandler handler, void* user) {
+    action_handler_ = handler;
+    action_user_ = user;
+  }
   UiSkin skin() const { return skin_; }
-  HWND hwnd() const { return hwnd_; }
+  HWND hwnd() const { return hwnd_.load(std::memory_order_acquire); }
   std::wstring StatusText() const;
   std::wstring HintText() const;
   int ScrollPosition() const { return scroll_; }
   int ScrollLimit() const { return std::max(0, content_height_ - viewport_height_); }
 
  private:
-  HWND hwnd_ = nullptr;
+  struct Chip {
+    int action = 0;
+    std::wstring label;
+    RECT rect{};
+  };
+
+  std::atomic<HWND> hwnd_{nullptr};
   Hook hook_ = nullptr;
   void* hook_self_ = nullptr;
+  ActionHandler action_handler_ = nullptr;
+  void* action_user_ = nullptr;
   std::wstring text_;
   std::wstring activity_;
+  std::wstring notice_;
+  ULONGLONG notice_until_ = 0;
   Phase phase_ = Phase::Pending;
   int recording_seconds_ = 0;
+  int audio_level_ = 0;
+  bool can_restore_ = false;
   bool error_ = false;
   bool editable_error_ = false;
   bool uncertain_ = false;
@@ -52,14 +75,22 @@ class ConfirmBox {
   int viewport_height_ = 0;
   int footer_height_ = 34;
   int line_height_ = 1;
+  bool follow_end_ = true;
   bool dragging_scroll_ = false;
   int drag_y_ = 0;
   int drag_scroll_ = 0;
+  int hover_chip_ = -1;
+  std::vector<Chip> chips_;
   std::wstring accessible_text_;
   UiSkin skin_ = UiSkin::Titanium;
   bool skin_loaded_ = false;
+  bool dwm_chrome_ = false;
 
   std::wstring DisplayText() const;
+  bool ShowInlineChips() const;
+  void UpdateAccessibleName();
+  void BuildChips(int width, int height);
+  int HitChip(int x, int y) const;
   void Paint();
   void Layout();
   void Scroll(int position);

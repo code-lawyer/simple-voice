@@ -6,8 +6,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $source = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
-$build = [IO.Path]::GetFullPath((Join-Path $source $BuildDir))
-$output = [IO.Path]::GetFullPath((Join-Path $source $OutputDir))
+$build = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $source $BuildDir }))
+$output = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $source $OutputDir }))
 $productHeader = Get-Content -LiteralPath (Join-Path $source 'src/product.hpp') -Raw
 if ($productHeader -notmatch '#define SIMPLE_VOICE_VERSION "([0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?)"') { throw 'Missing package version.' }
 $version = $Matches[1]
@@ -47,7 +47,7 @@ try {
     Copy-PackageFile $path "rime-data/$file"
   }
   Copy-PackageFile (Join-Path $source 'rime-data/SHA256SUMS') 'rime-data/SHA256SUMS'
-  foreach ($file in @('jieba.dict.utf8','hmm_model.utf8','user.dict.utf8','idf.utf8','stop_words.utf8','pinyin.txt','PINYIN-LICENSE.txt','README.md')) {
+  foreach ($file in @('jieba.dict.utf8','hmm_model.utf8','user.dict.utf8','pinyin.txt','PINYIN-LICENSE.txt','README.md')) {
     Copy-PackageFile (Join-Path $source "third_party/cppjieba/dict/$file") "third_party/cppjieba/dict/$file"
   }
   Copy-PackageFile (Join-Path $source 'third_party/cppjieba/LICENSE') 'third_party/cppjieba/LICENSE'

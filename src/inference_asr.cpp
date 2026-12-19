@@ -28,14 +28,41 @@ class Speech final:public InferenceBackend {
   std::vector<const char*> names;
   std::vector<std::pair<uint64_t,transcribe_device_t>> devices;
 
+  static constexpr size_t kCanonicalBuckets[] = {
+      16000 * 2 + 8000,  // 2.5 s (40,000 samples)
+      16000 * 5,         // 5.0 s (80,000 samples)
+      16000 * 10,        // 10.0 s (160,000 samples)
+      16000 * 15,        // 15.0 s (240,000 samples)
+  };
+  static size_t CanonicalBucket(size_t count) {
+    for (size_t b : kCanonicalBuckets) {
+      if (count <= b) return b;
+    }
+    return count;
+  }
   std::string Transcribe(const float* wave,int count,bool probe=false) {
+    // Snap every utterance up to one of 4 canonical bucket lengths by trailing
+    // zero-padding so ggml-vulkan never encounters an unseen encoder tensor
+    // shape (each distinct 1-second length otherwise triggers a 9-16 s Vulkan
+    // pipeline compilation stall and mid-utterance timeout).
+    const size_t raw_count = count > 0 ? static_cast<size_t>(count) : 0;
+    const size_t bucket = CanonicalBucket(raw_count);
+    std::vector<float> padded;
+    const float* data = wave;
+    int samples = count;
+    if (bucket > raw_count) {
+      padded.assign(bucket, 0.0f);
+      if (raw_count) std::memcpy(padded.data(), wave, raw_count * sizeof(float));
+      data = padded.data();
+      samples = static_cast<int>(bucket);
+    }
     transcribe_run_params params;
     transcribe_run_params_init(&params);
     if(!probe && !names.empty()) {
       params.vocabulary=names.data();
       params.n_vocabulary=static_cast<int>(names.size());
     }
-    if(transcribe_run(session,wave,count,&params)!=TRANSCRIBE_OK)throw std::runtime_error("asr-run");
+    if(transcribe_run(session,data,samples,&params)!=TRANSCRIBE_OK)throw std::runtime_error("asr-run");
     auto text=transcribe_full_text(session);
     return text?text:"";
   }
@@ -63,7 +90,7 @@ class Speech final:public InferenceBackend {
   }
   ~Speech() override {if(session)transcribe_close(session);}
   std::string Probe() override {
-    if(session)return CheckAudio();
+    if(session)return WakeSession();
     std::exception_ptr failure;
     for(const auto& entry:devices) {
       transcribe_model_load_params load;
@@ -82,6 +109,19 @@ class Speech final:public InferenceBackend {
     if(failure)std::rethrow_exception(failure);
     throw std::runtime_error("asr-model");
   }
+  std::string WakeSession() {
+    // Single lightweight GPU wake pass; never kill a verified session on brief
+    // background contention during an idle wake ping.
+    std::ifstream input(root/"probe.pcm",std::ios::binary);
+    std::vector<int16_t> pcm(16000*2);
+    input.read(reinterpret_cast<char*>(pcm.data()),pcm.size()*sizeof(int16_t));
+    pcm.resize(input.gcount()/sizeof(int16_t));
+    if(pcm.empty())return "gpu";
+    std::vector<float> wave(pcm.size());
+    for(size_t i=0;i<pcm.size();++i)wave[i]=pcm[i]/32768.f;
+    try { Transcribe(wave.data(),static_cast<int>(wave.size()),true); } catch(...) {}
+    return "gpu";
+  }
   std::string CheckAudio() {
     // Generated locally during preparation by Windows speech synthesis.
     std::ifstream input(root/"probe.pcm",std::ios::binary);
@@ -93,14 +133,28 @@ class Speech final:public InferenceBackend {
     for(auto s:pcm)wave.push_back(s/32768.f);
     // On a driver cache miss the other helper may still be compiling shaders.
     // Require a correct and fast repeat, with two bounded retries.
+    bool fast=false;
     for(int trial=0;trial<4;++trial) {
       const auto start=GetTickCount64();
       auto text=Transcribe(wave.data(),static_cast<int>(wave.size()),true);
       if(text.find("你好")==std::string::npos && text.find("Hello")==std::string::npos &&
          text.find("hello")==std::string::npos)throw std::runtime_error("probe-transcript");
-      if(trial && GetTickCount64()-start<=500)return "gpu";
+      if(trial && GetTickCount64()-start<=500) { fast=true; break; }
     }
-    throw std::runtime_error("slow-asr");
+    if(!fast)throw std::runtime_error("slow-asr");
+    // Pre-warm all remaining canonical Vulkan encoder compute buckets during
+    // background startup so no arbitrary utterance length (0-15 s) ever hits an
+    // uncompiled pipeline or mid-utterance timeout fallback (including 2.5 s
+    // even if probe.pcm itself exceeded 2.5 s).
+    const size_t warmed = CanonicalBucket(wave.size());
+    for (const size_t bucket_samples : kCanonicalBuckets) {
+      if (bucket_samples == warmed) continue;
+      std::vector<float> padded(bucket_samples, 0.0f);
+      const size_t copy_n = std::min(wave.size(), bucket_samples);
+      std::copy(wave.begin(), wave.begin() + copy_n, padded.begin());
+      try { Transcribe(padded.data(), static_cast<int>(padded.size()), true); } catch(...) {}
+    }
+    return "gpu";
   }
   std::string Run(const unsigned char* bytes,size_t length) override {
     if(!length || length%sizeof(float))return {};

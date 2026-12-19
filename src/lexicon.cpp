@@ -9,12 +9,15 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <filesystem>
 #include <set>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <cstdio>
+#include <io.h>
 #include <windows.h>
 
 namespace {
@@ -99,7 +102,35 @@ void CheckTermCapacity(sqlite3* db,const std::string& text) {
 struct Lexicon::Db {
   sqlite3* raw = nullptr;
   std::mutex mutex;
+  bool cache_valid = false;
+  std::int64_t cached_data_version = -1;
+  std::int64_t min_commit_unix = std::numeric_limits<std::int64_t>::max();
+  std::vector<std::string> cached_terms;
   ~Db() { if (raw) sqlite3_close(raw); }
+
+  void RefreshCacheLocked() {
+    Statement ver(raw, "PRAGMA data_version");
+    const std::int64_t data_version = ver.Row() ? ver.Int(0) : -1;
+    if (cache_valid && data_version == cached_data_version) return;
+    cached_terms.clear();
+    {
+      Statement terms(raw, "SELECT text FROM personal_terms");
+      while (terms.Row()) cached_terms.push_back(terms.Text(0));
+    }
+    min_commit_unix = std::numeric_limits<std::int64_t>::max();
+    {
+      // Read nullable MIN across each indexed table cleanly.
+      auto check_min = [&](const char* sql) {
+        Statement q(raw, sql);
+        if (q.Row()) min_commit_unix = std::min(min_commit_unix, q.Int(0));
+      };
+      check_min("SELECT last_commit_unix FROM personal_terms ORDER BY last_commit_unix ASC LIMIT 1");
+      check_min("SELECT last_commit_unix FROM entries ORDER BY last_commit_unix ASC LIMIT 1");
+      check_min("SELECT last_seen_unix FROM seen_phrase ORDER BY last_seen_unix ASC LIMIT 1");
+    }
+    cached_data_version = data_version;
+    cache_valid = true;
+  }
 };
 
 Lexicon::Lexicon(const std::string& path) : db_(std::make_unique<Db>()) {
@@ -108,6 +139,9 @@ Lexicon::Lexicon(const std::string& path) : db_(std::make_unique<Db>()) {
   Check(db_->raw, rc);
   Check(db_->raw, sqlite3_busy_timeout(db_->raw, 250));
   Exec(db_->raw,
+      "PRAGMA synchronous=NORMAL;"
+      "PRAGMA temp_store=MEMORY;"
+      "PRAGMA cache_size=-4000;"
       "CREATE TABLE IF NOT EXISTS entries (text TEXT PRIMARY KEY,pinyin TEXT NOT NULL,"
       "count INTEGER NOT NULL,last_commit_unix INTEGER NOT NULL,kind TEXT NOT NULL);"
       "CREATE TABLE IF NOT EXISTS seen_phrase (text TEXT PRIMARY KEY);"
@@ -125,6 +159,11 @@ Lexicon::Lexicon(const std::string& path) : db_(std::make_unique<Db>()) {
     Statement date(db_->raw, "UPDATE seen_phrase SET last_seen_unix=?1");
     date.Int(1, static_cast<std::int64_t>(std::time(nullptr))); date.Done();
   }
+  Exec(db_->raw,
+      "CREATE INDEX IF NOT EXISTS entries_expiry ON entries(last_commit_unix);"
+      "CREATE INDEX IF NOT EXISTS seen_expiry ON seen_phrase(last_seen_unix);"
+      "CREATE INDEX IF NOT EXISTS personal_expiry ON personal_terms(last_commit_unix);"
+      "CREATE INDEX IF NOT EXISTS personal_recent ON personal_terms(last_commit_unix DESC,text);");
   migration.Commit();
   Purge(db_->raw, static_cast<std::int64_t>(std::time(nullptr)));
   Exec(db_->raw,"PRAGMA secure_delete=ON;"
@@ -134,6 +173,7 @@ Lexicon::Lexicon(const std::string& path) : db_(std::make_unique<Db>()) {
     "hits INTEGER NOT NULL,reason INTEGER NOT NULL,PRIMARY KEY(word,at,source));"
     "CREATE INDEX IF NOT EXISTS review_expiry ON review_hits(at);"
     "CREATE TABLE IF NOT EXISTS review_examples(word TEXT PRIMARY KEY,example TEXT NOT NULL,at INTEGER NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS review_examples_expiry ON review_examples(at);"
     "CREATE TABLE IF NOT EXISTS review_dismissed(digest BLOB PRIMARY KEY,at_us INTEGER NOT NULL);"
     "CREATE INDEX IF NOT EXISTS review_dismissed_expiry ON review_dismissed(at_us);"
     "CREATE TABLE IF NOT EXISTS review_speech_pending(word TEXT PRIMARY KEY);");
@@ -143,13 +183,28 @@ Lexicon::~Lexicon() = default;
 
 bool Lexicon::Commit(const std::string& text, std::int64_t now) {
   std::lock_guard<std::mutex> lock(db_->mutex);
+  db_->RefreshCacheLocked();
+  const bool need_purge = db_->min_commit_unix != std::numeric_limits<std::int64_t>::max() &&
+                          (now - db_->min_commit_unix) > kDropSeconds;
+  std::vector<std::string> matched;
+  if (!text.empty()) {
+    for (const auto& term : db_->cached_terms) {
+      if (!term.empty() && text.find(term) != std::string::npos) matched.push_back(term);
+    }
+  }
+  if (!need_purge && matched.empty()) return false;
   Transaction transaction(db_->raw);
-  const bool candidate_table_changed = Purge(db_->raw, now);
+  const bool candidate_table_changed = need_purge ? Purge(db_->raw, now) : false;
   // Ordinary confirmation only refreshes terms the user explicitly saved.
-  Statement touch(db_->raw,
-      "UPDATE personal_terms SET count=MIN(count+1,1000000),last_commit_unix=?2 WHERE instr(?1,text)>0");
-  touch.Text(1,text); touch.Int(2,now); touch.Done();
+  if (!matched.empty()) {
+    Statement touch(db_->raw,
+        "UPDATE personal_terms SET count=MIN(count+1,1000000),last_commit_unix=?2 WHERE text=?1");
+    for (const auto& term : matched) {
+      touch.Text(1, term); touch.Int(2, now); touch.Done(); touch.Reset();
+    }
+  }
   transaction.Commit();
+  db_->cache_valid = false;
   return candidate_table_changed;
 }
 std::vector<Entry> Lexicon::Recent(int limit) { return Search("", limit); }
@@ -174,12 +229,6 @@ int Lexicon::LegacyCount() {
   Statement statement(db_->raw,"SELECT (SELECT count(*) FROM entries)+(SELECT count(*) FROM seen_phrase)");
   return statement.Row()?static_cast<int>(statement.Int(0)):0;
 }
-void Lexicon::ClearLegacy() {
-  std::lock_guard<std::mutex> lock(db_->mutex);
-  Transaction transaction(db_->raw);
-  Exec(db_->raw,"DELETE FROM entries; DELETE FROM seen_phrase;");
-  transaction.Commit();
-}
 void Lexicon::SaveTerm(const std::string& text, const std::string& code, std::int64_t now, const std::string& previous) {
   if(!ValidTerm(text,code))
     throw std::invalid_argument("词语须为1至128字，输入码仅使用小写英文字母");
@@ -196,6 +245,7 @@ void Lexicon::SaveTerm(const std::string& text, const std::string& code, std::in
       "INSERT INTO personal_terms(text,pinyin,count,last_commit_unix,kind) VALUES(?1,?2,0,?3,'user') "
       "ON CONFLICT(text) DO UPDATE SET pinyin=excluded.pinyin,last_commit_unix=excluded.last_commit_unix");
   save.Text(1,text); save.Text(2,code); save.Int(3,now); save.Done(); transaction.Commit();
+  db_->cache_valid = false;
 }
 bool Lexicon::Delete(const std::string& text,Entry* removed) {
   std::lock_guard<std::mutex> lock(db_->mutex);
@@ -205,6 +255,7 @@ bool Lexicon::Delete(const std::string& text,Entry* removed) {
   Entry deleted;
   if(removed) deleted=ReadEntry(drop);
   drop.Done();
+  db_->cache_valid = false;
   if(removed) *removed=std::move(deleted);
   return true;
 }
@@ -220,6 +271,7 @@ bool Lexicon::RestoreDeletedTerm(const Entry& removed) {
   add.Done();
   const bool restored=sqlite3_changes(db_->raw)>0;
   transaction.Commit();
+  if(restored) db_->cache_valid = false;
   return restored;
 }
 void Lexicon::ReplaceTerms(const std::vector<Entry>& rows,const std::function<void()>& update) {
@@ -237,6 +289,7 @@ void Lexicon::ReplaceTerms(const std::vector<Entry>& rows,const std::function<vo
     add.Text(1,row.text);add.Text(2,row.pinyin);add.Int(3,row.count);add.Int(4,row.last_commit_unix);add.Done();add.Reset();
   }
   if(update)update();transaction.Commit();
+  db_->cache_valid = false;
 }
 bool Lexicon::ExportTerms(const std::wstring& file) {
   const std::filesystem::path target(file), temp(file+L".tmp");
@@ -266,11 +319,13 @@ bool Lexicon::ExportTerms(const std::wstring& file) {
       }
     }
   }
-  std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+  FILE* out=_wfopen(temp.c_str(),L"wb");
   if(!out) return false;
-  out.write(content.data(),content.size());
-  out.close();
-  if(!out || !MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return false;
+  bool ok=content.empty() || std::fwrite(content.data(),1,content.size(),out)==content.size();
+  if(std::fflush(out)!=0 || _commit(_fileno(out))!=0) ok=false;
+  if(std::fclose(out)!=0) ok=false;
+  if(ok) ok=MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE;
+  if(!ok) { DeleteFileW(temp.c_str()); return false; }
   transaction.Commit();
   return true;
 }
@@ -351,6 +406,7 @@ void Lexicon::RecordReview(const std::vector<ReviewWord>& words,WordSource sourc
     example.Text(1,word.text); example.Text(2,word.example); example.Int(3,at); example.Done(); example.Reset();
   }
   tx.Commit();
+  db_->cache_valid = false;
 }
 
 std::vector<ReviewWord> Lexicon::ReviewWords(ReviewFilter filter,const std::string& query,
@@ -413,6 +469,7 @@ void Lexicon::SkipReview(const std::vector<std::string>& candidates) {
   DismissReviewWords dismissed(db_->raw);
   for(const auto& word:candidates) dismissed.Forget(word);
   tx.Commit();
+  db_->cache_valid = false;
 }
 
 bool Lexicon::ReviewCandidateExists(const std::string& candidate,std::int64_t now) {
@@ -458,6 +515,7 @@ void Lexicon::AcceptReview(const std::vector<ReviewChoice>& choices,std::int64_t
     if(!choice.from_example || choice.word==choice.candidate) dismissed.Forget(choice.candidate);
   }
   tx.Commit();
+  db_->cache_valid = false;
 }
 
 std::vector<std::string> Lexicon::PendingSpeechNames() {
@@ -473,4 +531,5 @@ void Lexicon::CompleteSpeechNames(const std::vector<std::string>& names) {
   Statement remove(db_->raw,"DELETE FROM review_speech_pending WHERE word=?1");
   for(const auto& name:names) {remove.Text(1,name); remove.Done(); remove.Reset();}
   tx.Commit();
+  db_->cache_valid = false;
 }

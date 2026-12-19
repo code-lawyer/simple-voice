@@ -58,9 +58,6 @@ inline KeyDecision PinyinController::Apply(KeyState state, Hotkey hotkey) {
     case KeyAction::OpenVoice:
       composer_->Clear();
       break;
-    case KeyAction::PassAfterClear:
-      composer_->Clear();
-      break;
     case KeyAction::ToRime:
       composer_->ProcessKeyWithModifiers(state.vk,
           state.shift != (state.caps && state.vk>=0x41 && state.vk<=0x5a), state.ctrl, state.alt);

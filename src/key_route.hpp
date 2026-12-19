@@ -11,8 +11,7 @@ enum class KeyAction {
   OpenVoice,
   VoiceEnter,
   VoiceEscape,
-  Consume,
-  PassAfterClear
+  Consume
 };
 
 struct KeyState {

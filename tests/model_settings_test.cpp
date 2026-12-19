@@ -40,6 +40,10 @@ void ModelSettingsSaveFailureKeepsWorkingChoice() {
 void ModelChangesHaveExplicitRuntimeBoundaries() {
   ModelSettings a,b;CHECK(SameModelRuntime(a,b));
   b.idle_minutes=0;CHECK(SameModelRuntime(a,b));
+  b.smart_correction=false;CHECK(!SameModelRuntime(a,b));
+  ModelSettings parsed_off;
+  CHECK(ParseModelSettings(SerializeModelSettings(b),parsed_off) && !parsed_off.smart_correction);
+  b.smart_correction=true;
   b.directories[2]=L"D:\\other";CHECK(SameModelRuntime(a,b));
   b.directories[0]=L"D:\\qwen";CHECK(!SameModelRuntime(a,b));
   b=a;b.hotwords="词语";CHECK(!SameModelRuntime(a,b));

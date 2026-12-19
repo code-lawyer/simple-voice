@@ -11,7 +11,7 @@ try {
   if (-not [Environment]::Is64BitOperatingSystem -or -not [Environment]::Is64BitProcess) {
     throw 'Simple Voice requires 64-bit Windows and 64-bit PowerShell.'
   }
-  if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'This preview supports Intel/AMD x64 Windows only.' }
+  if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Simple Voice supports Intel/AMD x64 Windows only.' }
   $engine = Join-Path $root 'voiceime_engine.exe'
   $registrar = Join-Path $root 'voiceime_register.exe'
   $dll = Join-Path $root 'voiceime_tsf.dll'
@@ -25,11 +25,15 @@ try {
         throw 'Install Microsoft Visual C++ x64 Redistributable, then run install.cmd again: https://aka.ms/vc14/vc_redist.x64.exe'
       }
     }
-    & (Join-Path $PSScriptRoot 'download_models.ps1') -Root $root -ForPackage -Offline:$Offline
+    $sharedModelsRoot = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'VoiceIme' } else { $root }
+    & (Join-Path $PSScriptRoot 'download_models.ps1') -Root $root -ModelsRoot $sharedModelsRoot -ForPackage -Offline:$Offline
     & $engine --check
     if ($LASTEXITCODE -ne 0) { throw 'Local model initialization failed. Check the message above and the Visual C++ x64 runtime.' }
-    & $engine --check-chinese
-    if ($LASTEXITCODE -ne 0) { throw 'Chinese-preferred model initialization failed. Run setup again to repair dependencies.' }
+    if ((Test-Path -LiteralPath (Join-Path $root 'models/final/model.int8.onnx')) -or
+        (Test-Path -LiteralPath (Join-Path $sharedModelsRoot 'models/final/model.int8.onnx'))) {
+      & $engine --check-chinese
+      if ($LASTEXITCODE -ne 0) { throw 'Chinese-preferred model initialization failed. Run setup again to repair dependencies.' }
+    }
     if ($Action -eq 'Check') {
       Write-Host 'Check complete. No microphone or system registration was used.'
       exit 0

@@ -22,7 +22,7 @@ bool ReadView(std::string_view data, RimeView& view) {
   next.ascii_punctuation = flags & 2;
   next.highlight = static_cast<unsigned char>(data[1]);
   next.caret = Read16(data, 3);
-  if (flags > 3 || count > 5 || (next.highlight && next.highlight >= count)) return false;
+  if (flags > 3 || count > 5 || (next.highlight < 0) || (next.highlight && static_cast<unsigned>(next.highlight) >= count)) return false;
   data.remove_prefix(5);
   auto take = [&](std::string& field) {
     if (data.size() < 2) return false;

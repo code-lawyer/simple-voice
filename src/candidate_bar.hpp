@@ -52,6 +52,7 @@ class CandidateBar {
   int hover_ = -1;
   UiSkin skin_ = UiSkin::Titanium;
   bool skin_loaded_ = false;
+  bool dwm_chrome_ = false;
 
   void EnsureWindow();
   void Paint();

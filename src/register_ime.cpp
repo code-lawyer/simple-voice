@@ -121,7 +121,7 @@ bool DeleteTree(HKEY root) {
 
 bool InstallLayout(bool uninstall) {
   const std::wstring layout = L"0804:" + GuidText(CLSID_VoiceIme) + GuidText(GUID_VoiceImeProfile);
-  const HMODULE input = LoadLibraryW(L"input.dll");
+  const HMODULE input = LoadLibraryExW(L"input.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (input == nullptr) return false;
   using InstallFn = BOOL(WINAPI*)(LPCWSTR, DWORD);
   auto install = reinterpret_cast<InstallFn>(GetProcAddress(input, "InstallLayoutOrTip"));
@@ -217,6 +217,7 @@ bool UnregisterProfile() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
   bool uninstall=false, wait_for_restart=false;std::wstring expected_user;
   for(int i=1;i<argc;++i) {
     if(std::strcmp(argv[i],"--unregister")==0)uninstall=true;

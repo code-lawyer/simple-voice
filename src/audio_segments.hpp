@@ -30,9 +30,46 @@ class SpeechPause {
     return energy<=static_cast<std::int64_t>(count)*45*45;
   }
 
+  // Adaptive ambient-noise floor for real microphones (-45 to -33 dBFS room
+  // noise). Digital-silence fixtures stay governed by classic Quiet().
+  bool IsQuietFrame(const std::int16_t* data,std::size_t count,bool update_stats) {
+    if(count==0) return true;
+    std::int64_t energy=0;
+    int peak=0;
+    for(std::size_t i=0;i<count;++i) {
+      const int v=data[i]<0 ? -static_cast<int>(data[i]) : static_cast<int>(data[i]);
+      if(v>peak) peak=v;
+      energy+=static_cast<std::int64_t>(v)*v;
+    }
+    const double rms=std::sqrt(static_cast<double>(energy)/static_cast<double>(count));
+    const bool digital_quiet=(peak<=200 && rms<=45.0);
+    if(update_stats) {
+      if(rms>max_rms_) max_rms_=rms;
+      if(rms>=800.0) {
+        speech_peak_rms_=speech_peak_rms_==0.0 ? rms : std::max(rms, speech_peak_rms_*0.985 + rms*0.015);
+      }
+      // Track ambient floor without letting loud-speech fricatives/dips pull it up.
+      const bool below_speech=(speech_peak_rms_==0.0 || rms<speech_peak_rms_*0.30);
+      const bool near_floor=(noise_frames_<3 || rms<=noise_rms_*1.65 + 25.0);
+      if(!digital_quiet && rms<=700.0 && below_speech && near_floor) {
+        if(!noise_frames_) noise_rms_=rms;
+        else noise_rms_=rms<noise_rms_ ? (noise_rms_*0.6 + rms*0.4) : (noise_rms_*0.94 + rms*0.06);
+        ++noise_frames_;
+      }
+    }
+    if(digital_quiet) return true;
+    if(noise_frames_>=3 && speech_peak_rms_>=800.0 && noise_rms_>45.0 && noise_rms_<=700.0 &&
+       speech_peak_rms_>=noise_rms_*2.8) {
+      const double rms_limit=std::min(750.0, noise_rms_*1.85 + 35.0);
+      const double peak_limit=std::min(2200.0, noise_rms_*5.0 + 180.0);
+      if(rms<=rms_limit && rms<=speech_peak_rms_*0.26 && peak<=peak_limit) return true;
+    }
+    return false;
+  }
+
   std::size_t Scan(const std::vector<std::int16_t>& pcm,std::size_t confirmed_speech) {
     while(cursor_+frame<=std::min(pcm.size(),segment_limit)) {
-      if(!Quiet(pcm.data()+cursor_,frame)) {
+      if(!IsQuietFrame(pcm.data()+cursor_,frame,true)) {
         // A resumed phrase confirms the earlier pause. Give short phrases and
         // brief hesitations their full joint context until the actual stop.
         if(!pending_cut_ && last_sound_>=short_limit && cursor_-last_sound_>=split_silence) {
@@ -73,12 +110,20 @@ class SpeechPause {
     return !pending_cut_ && last_sound_>=rate*5/2 && last_sound_+quiet<early_limit &&
            cursor_>=last_sound_+quiet ? last_sound_+quiet : 0;
   }
-  bool QuietRemainder(const std::vector<std::int16_t>& pcm) const {
-    return cursor_==pcm.size() || Quiet(pcm.data()+cursor_,pcm.size()-cursor_);
+  bool QuietRemainder(const std::vector<std::int16_t>& pcm) {
+    return cursor_==pcm.size() || IsQuietFrame(pcm.data()+cursor_,pcm.size()-cursor_,false);
   }
-  bool OnlyQuiet(const std::vector<std::int16_t>& pcm) const { return !last_sound_ && QuietRemainder(pcm); }
+  bool OnlyQuiet(const std::vector<std::int16_t>& pcm) {
+    if(!last_sound_ && QuietRemainder(pcm)) return true;
+    // Suppress steady ambient-only room noise recordings that never had speech.
+    if(noise_frames_>=5 && speech_peak_rms_==0.0 && max_rms_<=700.0 &&
+       max_rms_<=noise_rms_*1.6 + 35.0) return true;
+    return false;
+  }
  private:
   std::size_t cursor_=0,last_sound_=0,pending_cut_=0,resumed_at_=0;
+  double noise_rms_=0.0, speech_peak_rms_=0.0, max_rms_=0.0;
+  unsigned noise_frames_=0;
 };
 
 // A second decode can guess a word in clicks or fan noise. Require sustained
@@ -127,12 +172,29 @@ inline std::vector<AudioSegment> SegmentAudio(const std::vector<std::int16_t>& s
         result.push_back({start,center-start,false}); start=center; continue;
       }
       double best=std::numeric_limits<double>::max(); std::size_t cut=end;
+      double peak_energy=0.0;
       for(std::size_t candidate=start+10*rate;candidate+window<=end;candidate+=step) {
         double energy=0;
         for(std::size_t i=candidate;i<candidate+window;++i) { const double value=samples[i]; energy+=value*value; }
+        if(energy>peak_energy) peak_energy=energy;
         if(energy<=best) { best=energy; cut=candidate+window/2; }
       }
-      end=cut; forced=best/window>80*80;
+      // Require a sustained 120 ms quiet dip (not a 20 ms plosive stop-closure)
+      // before treating a real-mic ambient floor dip as a non-forced pause.
+      constexpr std::size_t sustain=rate*12/100;
+      double best_sustain=std::numeric_limits<double>::max();
+      std::size_t sustain_cut=0;
+      for(std::size_t candidate=start+10*rate;candidate+sustain<=end;candidate+=window) {
+        double energy=0;
+        for(std::size_t i=candidate;i<candidate+sustain;++i) { const double value=samples[i]; energy+=value*value; }
+        if(energy<best_sustain) { best_sustain=energy; sustain_cut=candidate+sustain/2; }
+      }
+      const double min_rms=std::sqrt(best/window);
+      const double sustain_rms=sustain_cut ? std::sqrt(best_sustain/sustain) : min_rms;
+      const double max_rms=std::sqrt(peak_energy/window);
+      const bool adaptive_pause=sustain_cut && max_rms>=800.0 && sustain_rms<=700.0 && sustain_rms<=max_rms*0.26;
+      end=adaptive_pause ? sustain_cut : cut;
+      forced = min_rms > 80.0 && !adaptive_pause;
     }
     result.push_back({start,end-start,forced}); start=end;
   }

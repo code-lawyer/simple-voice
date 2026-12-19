@@ -153,10 +153,26 @@ void AudioReadinessAndChunkingProtectBoundaries() {
   CHECK(!pause.Scan(speech,last_sound) && pause.PendingCut() && !pause.PreviewEnd());
   CHECK(pause.Scan(speech,speech.size()-SpeechPause::frame)==last_sound+SpeechPause::tail);
   InputPreferences preferences; preferences.learning=false; preferences.chinese_only=true; preferences.pause_ms=1200;
+  preferences.direct_commit=true;
   preferences.microphone=L"{0.0.1.test}.测试设备";
   const auto file = (TestScratchDirectory() / L"preferences.ini").wstring();
   CHECK(SaveInputPreferences(file,preferences)); const auto loaded=LoadInputPreferences(file);
-  CHECK(!loaded.learning && loaded.chinese_only && loaded.pause_ms==1200 && loaded.microphone==preferences.microphone);
+  CHECK(!loaded.learning && loaded.chinese_only && loaded.direct_commit && loaded.pause_ms==1200 && loaded.microphone==preferences.microphone);
+  // Real laptop microphone adaptive noise floor (~-40 dBFS ambient noise, ~-18 dBFS speech)
+  {
+    SpeechPause noisy;
+    std::vector<std::int16_t> audio;
+    auto push_tone = [&](std::size_t samples, double amp) {
+      for (std::size_t i = 0; i < samples; ++i)
+        audio.push_back(static_cast<std::int16_t>(std::sin(i * 0.45) * amp));
+    };
+    push_tone(6 * SpeechPause::frame, 350.0);    // 120 ms ambient room noise (~RMS 247, -42 dBFS)
+    push_tone(2 * SpeechPause::rate, 4000.0);    // 2.0 s human speech (~RMS 2828, -21 dBFS)
+    push_tone(SpeechPause::tail, 360.0);         // 200 ms natural pause on real mic
+    CHECK(!noisy.Scan(audio, 0));
+    CHECK(noisy.PreviewEnd() == audio.size());   // Adaptive VAD triggers pause pre-computation!
+    CHECK(noisy.QuietRemainder(audio));
+  }
   preferences.microphone=L"device\nlearning=1"; CHECK(!SaveInputPreferences(file,preferences));
   CHECK(!LoadInputPreferences(file).learning);
 }

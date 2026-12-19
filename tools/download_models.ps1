@@ -1,5 +1,6 @@
 ﻿param(
   [string]$Root = (Split-Path -Parent $PSScriptRoot),
+  [string]$ModelsRoot = '',
   [switch]$ForPackage,
   [switch]$Offline,
   [switch]$RuntimeOnly,
@@ -30,12 +31,14 @@ if ($Use7Zip) {
 }
 function Write-DownloadStep([string]$Text) { Write-Host ("[{0:HH:mm:ss} UTC] {1}" -f [DateTime]::UtcNow,$Text) }
 $Root = [IO.Path]::GetFullPath($Root)
+$modelsBase = if ($ModelsRoot) { [IO.Path]::GetFullPath($ModelsRoot) } else { $Root }
 $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'dependencies.json') -Raw | ConvertFrom-Json
 if ($OnlyModel -and ($RuntimeOnly -or $ForPackage)) { throw 'A model-only download cannot replace runtime files.' }
 if ($InferenceOnly -and ($OnlyModel -or $RuntimeOnly -or $ForPackage)) { throw 'Invalid inference preparation request.' }
 if ($StatusFile) {
   $StatusFile = [IO.Path]::GetFullPath($StatusFile)
-  if (-not $StatusFile.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+  if (-not $StatusFile.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -and
+      -not $StatusFile.StartsWith($modelsBase.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Download status must stay inside the selected data directory.'
   }
 }
@@ -63,6 +66,14 @@ function Get-ChildPath([string]$Relative) {
   return $path
 }
 
+function Get-ModelChildPath([string]$Relative) {
+  $path = [IO.Path]::GetFullPath((Join-Path $modelsBase $Relative))
+  if (-not $path.StartsWith($modelsBase.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Model dependency path must be inside the model directory: $Relative"
+  }
+  return $path
+}
+
 function Test-Files([string]$Directory, $Files) {
   foreach ($file in $Files.PSObject.Properties) {
     $path = Join-Path $Directory $file.Name
@@ -83,9 +94,12 @@ foreach ($pack in $manifest.artifacts) {
   if ($RuntimeOnly -and $pack.Id -ne 'runtime') { continue }
   Write-DownloadStep "Checking installed files: $($pack.Id)"
   Set-DownloadStatus '正在检查本地文件…'
-  $destination = Get-ChildPath $pack.Destination
-  if (-not (Test-Files $destination $pack.Files)) {
-    $cache = Get-ChildPath '.downloads'
+  $useSharedModelDir = $pack.Id -ne 'runtime'
+  $packChild = { param([string]$Rel) if ($useSharedModelDir) { Get-ModelChildPath $Rel } else { Get-ChildPath $Rel } }
+  $destination = & $packChild $pack.Destination
+  $alreadyInRoot = $useSharedModelDir -and ($modelsBase -ne $Root) -and (Test-Files (Get-ChildPath $pack.Destination) $pack.Files)
+  if (-not $alreadyInRoot -and -not (Test-Files $destination $pack.Files)) {
+    $cache = & $packChild '.downloads'
     New-Item -ItemType Directory -Force -Path $cache | Out-Null
     $archive = Join-Path $cache ($pack.Folder + '.tar.bz2')
     Write-DownloadStep "Checking cached archive: $($pack.Id)"
@@ -99,12 +113,12 @@ foreach ($pack in $manifest.artifacts) {
       $completePartial = (Test-Path -LiteralPath $partial -PathType Leaf) -and
         ((Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -eq $pack.Sha256)
       if (-not $completePartial) {
-        & $nativeCurl --location --fail --retry 3 --connect-timeout 30 --max-time 1800 --continue-at - --output $partial $pack.Url
+        & $nativeCurl --proto =https --proto-redir =https --location --fail --retry 3 --connect-timeout 30 --max-time 1800 --continue-at - --output $partial $pack.Url
         if ($LASTEXITCODE -eq 33) {
           # Some HTTP endpoints cannot resume. Keep the old bytes recoverable.
-          $previous = Get-ChildPath ('.downloads/unresumable-' + [Guid]::NewGuid().ToString('N') + '.tar.bz2')
+          $previous = & $packChild ('.downloads/unresumable-' + [Guid]::NewGuid().ToString('N') + '.tar.bz2')
           if (Test-Path -LiteralPath $partial) { Move-Item -LiteralPath $partial -Destination $previous }
-          & $nativeCurl --location --fail --retry 3 --connect-timeout 30 --max-time 1800 --output $partial $pack.Url
+          & $nativeCurl --proto =https --proto-redir =https --location --fail --retry 3 --connect-timeout 30 --max-time 1800 --output $partial $pack.Url
         }
         if ($LASTEXITCODE -ne 0) { throw "Download failed: $($pack.Url). Run setup again to retry." }
       }
@@ -112,14 +126,14 @@ foreach ($pack in $manifest.artifacts) {
       Set-DownloadStatus '下载完成，正在校验…'
       if ((Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $pack.Sha256) {
         # Preserve corrupt downloads for diagnosis; a retry starts a new file.
-        $quarantine = Get-ChildPath ('.downloads/invalid-' + [Guid]::NewGuid().ToString('N') + '.tar.bz2')
+        $quarantine = & $packChild ('.downloads/invalid-' + [Guid]::NewGuid().ToString('N') + '.tar.bz2')
         Move-Item -LiteralPath $partial -Destination $quarantine
         throw "SHA-256 mismatch for $($pack.Id); nothing was installed."
       }
       Move-Item -LiteralPath $partial -Destination $archive -Force
     }
     Write-DownloadStep "Archive verified; extracting: $($pack.Id)"
-    $stage = Get-ChildPath ('.downloads/extract-' + [Guid]::NewGuid().ToString('N'))
+    $stage = & $packChild ('.downloads/extract-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $stage | Out-Null
     try {
       Set-DownloadStatus '正在解压并校验模型文件…'
@@ -140,7 +154,7 @@ foreach ($pack in $manifest.artifacts) {
       New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
       $backup = $null
       if (Test-Path -LiteralPath $destination) {
-        $backup = Get-ChildPath ($pack.Destination + '.previous-' + [Guid]::NewGuid().ToString('N'))
+        $backup = & $packChild ($pack.Destination + '.previous-' + [Guid]::NewGuid().ToString('N'))
         Move-Item -LiteralPath $destination -Destination $backup
       }
       try { Move-Item -LiteralPath $extracted -Destination $destination }
@@ -149,6 +163,9 @@ foreach ($pack in $manifest.artifacts) {
           Move-Item -LiteralPath $backup -Destination $destination
         }
         throw
+      }
+      if (-not $Offline -and (Test-Path -LiteralPath $archive -PathType Leaf)) {
+        Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
       }
     } finally {
       $staging = Get-Item -LiteralPath $stage -Force -ErrorAction Stop

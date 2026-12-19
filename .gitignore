@@ -17,8 +17,7 @@ third_party/sherpa-onnx/
 # Machine-specific audits and research notes remain local.
 /docs/2026-*.md
 /RESEARCH.md
-.impeccable/*
-!.impeccable/design.json
+.impeccable/
 /docs/design/skin-directions.md
 /docs/design/skins/skin-comparison.jpg
 
