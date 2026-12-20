@@ -9,13 +9,6 @@
 #include <ctime>
 
 void RecognitionFormattingPreservesInformation() {
-  CHECK(HasMixedChineseEnglish("请检查英文短语。Hello world"));
-  CHECK(HasMixedChineseEnglish("API 返回了 3 个结果。"));
-  CHECK(!HasMixedChineseEnglish("下午3点开会。"));
-  CHECK(!HasMixedChineseEnglish("Hello world."));
-  CHECK(NeedsReferenceDecode("请检查 API。"));
-  CHECK(NeedsReferenceDecode("用“虫”字一词来称呼。"));
-  CHECK(!NeedsReferenceDecode("付款比例改成百分之二十。"));
   CHECK(SameShortRecognition(" Nine. ","9"));
   CHECK(SameShortRecognition("零。","Zero."));
   CHECK(!SameShortRecognition("1.5","15"));

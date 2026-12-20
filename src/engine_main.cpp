@@ -405,7 +405,8 @@ class Engine {
   std::unique_ptr<Recognizer> prepared_;
   std::string final_result_, final_error_, original_text_, polished_result_;
   bool polishing_ = false, polished_changed_ = false;
-  std::uint64_t polish_utterance_ = 0;
+  std::uint64_t polish_utterance_ = 0, polish_thread_gen_ = 0;
+  std::atomic<bool> polish_cancel_{false};
   bool preparing_=false, fake_=false;
   bool preload_on_activate_=true, preloading_=false;
   bool activating_model_=false,downloading_=false,download_ok_=false;
@@ -834,17 +835,21 @@ void Engine::StartFinalizer() {
 void Engine::StartAsyncPolish(std::uint64_t generation) {
   StopPolishAsync();
   if (!recognizer_ || !recognizer_->Healthy()) return;
+  polish_cancel_.store(false, std::memory_order_release);
   polishing_ = true;
   polish_utterance_ = generation;
+  polish_thread_gen_ = generation;
   polished_result_.clear();
   polished_changed_ = false;
   polish_thread_ = std::thread([this, generation] {
     bool changed = false;
     std::string result;
-    try {
-      if (recognizer_) result = recognizer_->PolishLast(&changed);
-    } catch (...) {
-      changed = false;
+    if (!polish_cancel_.load(std::memory_order_acquire)) {
+      try {
+        if (recognizer_) result = recognizer_->PolishLast(&changed);
+      } catch (...) {
+        changed = false;
+      }
     }
     polished_result_ = std::move(result);
     polished_changed_ = changed;
@@ -854,12 +859,14 @@ void Engine::StartAsyncPolish(std::uint64_t generation) {
 }
 
 void Engine::StopPolishAsync() {
+  polish_cancel_.store(true, std::memory_order_release);
   polishing_ = false;
   polish_utterance_ = 0;
   if (polish_thread_.joinable()) {
     if (recognizer_) recognizer_->CancelPolish();
     polish_thread_.join();
   }
+  polish_thread_gen_ = 0;
 }
 
 void Engine::PublishFinal(const std::string& final_text) {
@@ -1211,6 +1218,7 @@ void Engine::IncludeWaitingSpeechNames(ModelSettings& settings) {
 std::wstring Engine::RestoreBackup(const std::wstring& folder) {
     if(!lexicon_)return L"个人词库不可用，暂时无法恢复。";
     if(session_.phase()!=Phase::Idle || preparing_ || downloading_ || finalize_thread_.joinable())return L"请先确认或取消当前语音，再恢复备份。";
+    StopPolishAsync();
     try {
       // Old preferences contain chinese_only. Pin the current model before
       // restoring those bytes so a restart cannot re-import a legacy choice.
@@ -1550,6 +1558,7 @@ void Engine::OnPipe(ClientId sender, const Message& message, bool resumed) {
     }
     commit_client_ = sender;
     if (polishing_) {
+      polish_cancel_.store(true, std::memory_order_release);
       polishing_ = false;
       polish_utterance_ = 0;
       if (recognizer_) recognizer_->CancelPolish();
@@ -1754,10 +1763,12 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
     return 0;
   }
   if (message == kPolishedMessage) {
+    const auto gen = static_cast<std::uint64_t>(wparam);
+    if (gen != polish_thread_gen_) return 0;
     if (polish_thread_.joinable()) polish_thread_.join();
+    polish_thread_gen_ = 0;
     polishing_ = false;
     model_last_used_ = GetTickCount64();
-    const auto gen = static_cast<std::uint64_t>(wparam);
     if (gen == utterance_generation_ && gen == polish_utterance_ &&
         session_.phase() == Phase::Pending && session_.box_text() == original_text_) {
       if (recognizer_) inference_status_ = recognizer_->Diagnostics();
@@ -1770,7 +1781,7 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
         UpdateBox();
       }
     }
-    polish_utterance_ = 0;
+    if (gen == polish_utterance_) polish_utterance_ = 0;
     return 0;
   }
   if (message == kPartialMessage) {

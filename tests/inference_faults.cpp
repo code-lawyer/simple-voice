@@ -14,18 +14,24 @@ int Child(char** argv) {
   auto h=[](char* arg){return reinterpret_cast<HANDLE>(std::strtoull(arg,nullptr,10));};
   auto wire=static_cast<InferenceWire*>(MapViewOfFile(h(argv[2]),FILE_MAP_WRITE,0,0,sizeof(InferenceWire)));
   if(!wire)return 9;
+  const std::string kind=argv[1];
   const std::string scenario=wire->hints;
   auto reply=[&](const std::string& text){
     std::memcpy(wire->payload,text.data(),text.size());wire->bytes=static_cast<uint32_t>(text.size());
     SetEvent(h(argv[4]));
   };
   if(scenario=="no-driver")return 5;
+  if(scenario=="17b-fallback" && kind=="asr17b") {reply("no-discrete-device");return 5;}
   if(scenario=="warming")Sleep(2000);
-  reply("gpu");
+  if(scenario=="cancel-warmup") {
+    Sleep(150);
+    if(InterlockedCompareExchange(&wire->cancelled,0,0)!=0) {reply("probe-transcript");return 5;}
+  }
+  reply(kind=="asr17b"?"gpu-1.7b":"gpu");
   for(int n=0;WaitForSingleObject(h(argv[3]),5000)==WAIT_OBJECT_0;++n) {
-    if(scenario=="crash" || (scenario=="middle" && n==1))return 3;
+    if(scenario=="crash" || ((scenario=="middle" || scenario=="17b-transient") && n==1))return 3;
     if(scenario=="hang")Sleep(2500);
-    if(scenario=="deadline") {
+    if(scenario=="deadline" || scenario=="cancel-warmup") {
       if(n==0) {
         const auto end=GetTickCount64()+2500;
         while(GetTickCount64()<end && !InterlockedCompareExchange(&wire->cancelled,0,0))Sleep(5);
@@ -33,6 +39,12 @@ int Child(char** argv) {
       } else SetEvent(h(argv[4]));
       continue;
     }
+    if(scenario=="unk-and-blank") {
+      reply(n==0?"有<unk>缺段":"");
+      continue;
+    }
+    if(scenario=="17b-fallback") {reply("0.6B回落成功");continue;}
+    if(scenario=="17b-transient") {reply("1.7B正常");continue;}
     if(scenario=="corrupt") {
       wire->bytes=sizeof(wire->payload)+1;SetEvent(h(argv[4]));continue;
     }
@@ -107,5 +119,60 @@ int main(int argc,char** argv) {
   CHECK(peer.BeginUtterance());
   const auto next="下一句应使用已经加载的模型。";
   CHECK(peer.Correct(next,reason)==next && reason=="unchanged");
+
+  // Fresh v1.1.0 1.7B-only install: transient crash must retry 1.7B instead of permanently bricking GPU ASR.
+  const auto root_17b_only=fs::path(ExecutableDirectory())/"fake-models-17b-only";
+  fs::remove_all(root_17b_only);
+  fs::create_directories(root_17b_only/asr_17b_folder);
+  {
+    InferenceClient asr17b(InferenceKind::Asr);
+    asr17b.Start(root_17b_only,"17b-transient");
+    CHECK(Wait(asr17b) && asr17b.Status()=="gpu-1.7b");
+    bool ok=false;
+    CHECK(asr17b.Decode(wave,&ok)=="1.7B正常" && ok);
+    CHECK(asr17b.Decode(wave,&ok).empty() && !ok && asr17b.Status()=="crashed");
+    Sleep(1050);
+    asr17b.BeginUtterance();
+    CHECK(Wait(asr17b) && asr17b.Status()=="gpu-1.7b");
+    CHECK(asr17b.Decode(wave,&ok)=="1.7B正常" && ok);
+  }
+
+  // Dual 1.7B + 0.6B install: capability failure on 1.7B immediately falls back to 0.6B during warmup.
+  const auto root_dual=fs::path(ExecutableDirectory())/"fake-models-dual";
+  fs::remove_all(root_dual);
+  fs::create_directories(root_dual/asr_17b_folder);
+  fs::create_directories(root_dual/asr_folder);
+  {
+    InferenceClient dual(InferenceKind::Asr);
+    dual.Start(root_dual,"17b-fallback");
+    CHECK(Wait(dual) && dual.Status()=="gpu");
+    bool ok=false;
+    CHECK(dual.Decode(wave,&ok)=="0.6B回落成功" && ok);
+  }
+
+  // Decode() must mark <unk> as failed (*succeeded=false) so CPU fallback runs,
+  // while clean silence ("") stays succeeded (*succeeded=true).
+  {
+    InferenceClient check(InferenceKind::Asr);
+    check.Start(root_17b_only,"unk-and-blank");
+    CHECK(Wait(check));
+    bool ok=true;
+    CHECK(check.Decode(wave,&ok).empty() && !ok);
+    CHECK(check.Decode(wave,&ok).empty() && ok);
+  }
+
+  // CancelInFlight() during warmup must not abort Probe(); pre-set external_cancel
+  // prevents lost-cancellation races before Request() starts.
+  {
+    InferenceClient guard(InferenceKind::Asr);
+    guard.Start(root_17b_only,"cancel-warmup");
+    Sleep(20);
+    guard.CancelInFlight();
+    CHECK(Wait(guard) && guard.Status()=="gpu-1.7b");
+    std::atomic<bool> pre_cancelled{true};
+    bool ok=true;
+    CHECK(guard.Decode(wave,&ok,&pre_cancelled).empty() && !ok);
+  }
+
   return g_failed?1:0;
 }

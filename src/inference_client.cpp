@@ -14,7 +14,7 @@ struct InferenceClient::Process {
   InferenceWire* wire=nullptr;
   ULONGLONG started=GetTickCount64();
   ULONGLONG last_activity=started;
-  bool ready=false,discard_reply=false;
+  bool ready=false,discard_reply=false,in_flight=false;
   ~Process() {
     if(child && WaitForSingleObject(child,0)==WAIT_TIMEOUT)TerminateProcess(child,1);
     if(wire)UnmapViewOfFile(wire);
@@ -69,33 +69,64 @@ static bool IsReadyStatus(const std::string& s) {
   return s == "gpu" || s == "gpu-1.7b" || s == "cpu";
 }
 
+static bool IsCapabilityFailure(const std::string& reason) {
+  return reason == "no-discrete-device" || reason == "slow-asr" || reason == "asr-model" ||
+         reason == "asr-init" || reason == "file" || reason == "library" ||
+         reason == "integrity" || reason == "unexpected-library" || reason == "probe" ||
+         reason == "probe-audio" || reason == "probe-transcript";
+}
+
 InferenceClient::InferenceClient(InferenceKind kind):kind_(kind){}
-InferenceClient::~InferenceClient()=default;
+InferenceClient::~InferenceClient() {
+  std::unique_ptr<Process> owned;
+  {
+    std::lock_guard<std::mutex> lock(cancel_mu_);
+    owned = std::move(process_);
+  }
+}
+bool InferenceClient::HasModelPack(const char* folder) const {
+  std::error_code ec;
+  const auto exe = ExecutableDirectory();
+  const auto shared = VoiceUserDataDirectory();
+  if (!models_.empty() && fs::is_directory(models_ / folder, ec)) return true;
+  if (!exe.empty() && fs::is_directory(fs::path(exe) / L"models" / folder, ec)) return true;
+  if (!shared.empty() && fs::is_directory(fs::path(shared) / L"models" / folder, ec)) return true;
+  return false;
+}
 void InferenceClient::Start(const fs::path& models,const std::string& hints) noexcept {
   try {
     models_=models;hints_=hints;
     Launch();
   } catch(...) {
+    std::unique_ptr<Process> owned;
     std::lock_guard<std::mutex> lock(cancel_mu_);
-    process_.reset();
+    owned = std::move(process_);
   }
 }
 void InferenceClient::Retire(const std::string& reason) {
+  const bool was_17b = kind_ == InferenceKind::Asr && active_17b_ && prefer_17b_;
   {
+    std::unique_ptr<Process> owned;
     std::lock_guard<std::mutex> lock(cancel_mu_);
-    process_.reset();
+    owned = std::move(process_);
   }
-  const bool fallback_from_17b = kind_ == InferenceKind::Asr && active_17b_ && prefer_17b_;
+  active_17b_ = false;
+  // Only demote from 1.7B to 0.6B on hardware/model capability failures when
+  // a 0.6B pack actually exists on disk; transient failures retry 1.7B.
+  const bool fallback_from_17b = was_17b && IsCapabilityFailure(reason) && HasModelPack(asr_folder);
   if (fallback_from_17b) {
     prefer_17b_ = false;
-    active_17b_ = false;
+    failures_ = 0;
+    retry_at_ = 0;
+    Launch();
+    return;
   }
   status_=reason;
   // Retry only at an utterance boundary. Repeated failures are spaced out,
   // including when idle release is disabled.
   constexpr unsigned backoff[]={1000,10000,60000,300000};
-  retry_at_=GetTickCount64()+(fallback_from_17b ? 0 : backoff[failures_]);
-  if(!fallback_from_17b && failures_+1<std::size(backoff))++failures_;
+  retry_at_=GetTickCount64()+backoff[failures_];
+  if(failures_+1<std::size(backoff))++failures_;
 }
 bool InferenceClient::BeginUtterance() {
   if(!process_ && retry_at_ && GetTickCount64()>=retry_at_)Launch();
@@ -122,6 +153,11 @@ void InferenceClient::Launch() noexcept {
           dir = r / asr_folder;
           break;
         }
+        if (!prefer_17b_ && fs::is_directory(r / asr_17b_folder)) {
+          dir = r / asr_17b_folder;
+          is_17b = true;
+          break;
+        }
       } else if (fs::is_directory(r / polish_folder)) {
         dir = r / polish_folder;
         break;
@@ -140,7 +176,9 @@ void InferenceClient::Launch() noexcept {
 }
 void InferenceClient::CancelInFlight() noexcept {
   std::lock_guard<std::mutex> lock(cancel_mu_);
-  if (process_ && process_->wire) InterlockedExchange(&process_->wire->cancelled, 1);
+  if (process_ && process_->wire && process_->in_flight) {
+    InterlockedExchange(&process_->wire->cancelled, 1);
+  }
 }
 bool InferenceClient::Draining() const {return process_ && process_->discard_reply;}
 bool InferenceClient::Ready() {
@@ -177,15 +215,18 @@ void InferenceClient::PrimeAfterIdle() {
   if(now-p.last_activity<120000)return;
   // Wake a sleeping GPU with one lightweight local calibration signal while
   // the CPU is already taking dictation.
+  InterlockedExchange(&p.wire->cancelled, 0);
   p.wire->bytes=0;
   p.started=now;
   p.ready=false;
   status_="priming";
   if(!SetEvent(p.request))Retire("crashed");
 }
-std::string InferenceClient::Request(const void* data,size_t bytes,unsigned timeout_ms,bool* succeeded) {
+std::string InferenceClient::Request(const void* data,size_t bytes,unsigned timeout_ms,bool* succeeded,
+                                     const std::atomic<bool>* external_cancel) {
   if(succeeded)*succeeded=false;
   if(!bytes || bytes>sizeof(InferenceWire::payload))return {};
+  if(external_cancel && external_cancel->load(std::memory_order_acquire))return {};
   if(process_ && !process_->ready && status_=="priming") {
     // Allow a brief in-flight GPU wake ping to finish instead of immediately
     // falling back to a ~1.5 s CPU decode.
@@ -202,10 +243,19 @@ std::string InferenceClient::Request(const void* data,size_t bytes,unsigned time
   }
   if(!Ready())return {};
   auto& p=*process_;
-  InterlockedExchange(&p.wire->cancelled,0);
+  {
+    std::lock_guard<std::mutex> lock(cancel_mu_);
+    if(external_cancel && external_cancel->load(std::memory_order_acquire))return {};
+    InterlockedExchange(&p.wire->cancelled,0);
+    p.in_flight=true;
+  }
   std::memcpy(p.wire->payload,data,bytes);
   p.wire->bytes=static_cast<std::uint32_t>(bytes);
   const auto wait=SetEvent(p.request)?p.Wait(timeout_ms):WAIT_FAILED;
+  {
+    std::lock_guard<std::mutex> lock(cancel_mu_);
+    p.in_flight=false;
+  }
   if(wait==WAIT_TIMEOUT && kind_==InferenceKind::Polish && (status_=="gpu" || status_=="gpu-1.7b")) {
     // Stop at the next token boundary without reloading the entire 4B model.
     InterlockedExchange(&p.wire->cancelled,1);
@@ -224,16 +274,28 @@ std::string InferenceClient::Request(const void* data,size_t bytes,unsigned time
   Retire(wait==WAIT_TIMEOUT?"timeout":"crashed");
   return {};
 }
-std::string InferenceClient::Decode(const std::vector<float>& wave,bool* succeeded) {
+std::string InferenceClient::Decode(const std::vector<float>& wave,bool* succeeded,
+                                    const std::atomic<bool>* external_cancel) {
   bool ok=false;
   const unsigned timeout = wave.size()<=80000 ? (active_17b_ ? 2500u : 1500u) : (active_17b_ ? 5000u : 3500u);
-  auto text=Request(wave.data(),wave.size()*sizeof(float),timeout,&ok);
-  if(succeeded)*succeeded=ok;
-  if(!ok)return {};
-  return CanCorrect(text)?text:std::string{};
+  auto text=Request(wave.data(),wave.size()*sizeof(float),timeout,&ok,external_cancel);
+  if(!ok) {
+    if(succeeded)*succeeded=false;
+    return {};
+  }
+  if(text.find_first_not_of(" \r\n\t")==std::string::npos) {
+    if(succeeded)*succeeded=true;
+    return {};
+  }
+  if(!CanCorrect(text)) {
+    if(succeeded)*succeeded=false;
+    return {};
+  }
+  if(succeeded)*succeeded=true;
+  return text;
 }
 std::string InferenceClient::Correct(const std::string& source,std::string& status,std::string* test_candidate,
-                                     unsigned min_deadline_ms) {
+                                     unsigned min_deadline_ms,const std::atomic<bool>* external_cancel) {
   status="ineligible";
   if(!CanCorrect(source))return source;
   if(!Ready()) {status=status_;return source;}
@@ -258,7 +320,7 @@ std::string InferenceClient::Correct(const std::string& source,std::string& stat
     const auto now=GetTickCount64();
     if(now>=deadline) {status="timeout";return source;}
     bool part_ok=false;
-    auto candidate=Request(part.data(),part.size(),static_cast<unsigned>(deadline-now),&part_ok);
+    auto candidate=Request(part.data(),part.size(),static_cast<unsigned>(deadline-now),&part_ok,external_cancel);
     if(test_candidate)*test_candidate+=candidate;
     if(!part_ok) {
       status=IsReadyStatus(status_) ? "cancelled" : status_;

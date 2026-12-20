@@ -9,6 +9,7 @@
 #include "windows_paths.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -170,7 +171,8 @@ std::string StripLiveTrailingPeriod(const std::string& utf8) {
 }
 
 // Trim a short duplicate seam (e.g. 1-6 matching chars) when appending fresh
-// Zipformer syllables after a GPU Qwen3-ASR live snapshot.
+// Zipformer syllables after a GPU Qwen3-ASR live snapshot. Case-insensitive for
+// ASCII so ALL-CAPS Zipformer English merges cleanly with cased Qwen3 output.
 std::string StripSeamOverlap(const std::string& base_utf8, const std::string& tail_utf8) {
   if (base_utf8.empty() || tail_utf8.empty()) return tail_utf8;
   const auto base_w = Utf8ToWide(base_utf8);
@@ -179,9 +181,12 @@ std::string StripSeamOverlap(const std::string& base_utf8, const std::string& ta
     return c == L' ' || c == L'\t' || c == L'，' || c == L'。' || c == L'、' ||
            c == L'！' || c == L'？' || c == L',' || c == L'.' || c == L'!' || c == L'?';
   };
+  auto fold = [](wchar_t c) -> wchar_t {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + (L'a' - L'A')) : c;
+  };
   std::wstring base_clean;
   for (auto it = base_w.rbegin(); it != base_w.rend() && base_clean.size() < 8; ++it) {
-    if (!is_punct(*it)) base_clean.push_back(*it);
+    if (!is_punct(*it)) base_clean.push_back(fold(*it));
   }
   std::reverse(base_clean.begin(), base_clean.end());
   size_t tail_start = 0;
@@ -189,9 +194,15 @@ std::string StripSeamOverlap(const std::string& base_utf8, const std::string& ta
   const std::wstring_view tail_view(tail_w.data() + tail_start, tail_w.size() - tail_start);
   const size_t max_k = std::min<size_t>({base_clean.size(), tail_view.size(), 6});
   for (size_t k = max_k; k >= 1; --k) {
-    if (base_clean.compare(base_clean.size() - k, k, tail_view.data(), k) == 0) {
-      return WideToUtf8(std::wstring(tail_view.substr(k)));
+    if (k < tail_view.size() && tail_view[k] >= 0xDC00 && tail_view[k] <= 0xDFFF) continue;
+    bool match = true;
+    for (size_t i = 0; i < k; ++i) {
+      if (base_clean[base_clean.size() - k + i] != fold(tail_view[i])) {
+        match = false;
+        break;
+      }
     }
+    if (match) return WideToUtf8(std::wstring(tail_view.substr(k)));
   }
   return tail_utf8;
 }
@@ -212,6 +223,7 @@ class SherpaRecognizer : public Recognizer {
   struct OfflineJob {
     std::vector<std::int16_t> pcm;
     std::string text;
+    std::string provisional_text;
     bool try_gpu = false, gpu = false;
     bool live_preview = false;
     ULONGLONG decode_ms = 0;
@@ -219,6 +231,7 @@ class SherpaRecognizer : public Recognizer {
     std::size_t snap_samples = 0, snap_stream_len = 0, snap_last_sound = 0;
     float snap_end_sec = 0.0f;
     std::uint64_t segment_epoch = 0;
+    std::atomic<bool> aborted{false};
     bool ready = false, retry_short = false, recovered = false, mandarin = false;
   };
   using Job = std::shared_ptr<OfflineJob>;
@@ -275,23 +288,23 @@ class SherpaRecognizer : public Recognizer {
       bool ok = false;
       if (qwen_ && built_in) {
         gpu_.Start(models, hotwords_);
-        // Wait briefly for the discrete GPU accelerator (1.7B / 0.6B) to verify.
-        // When GPU is ready, skip eagerly loading the 941 MB CPU ONNX fallback
+        // Wait briefly for the discrete GPU accelerator (1.7B, or automatic 0.6B fallback)
+        // to verify. When GPU is ready, skip eagerly loading the 941 MB CPU ONNX fallback
         // (saving ~1 GB RAM and ~5 s startup); it loads lazily only if GPU fails.
-        const auto deadline = GetTickCount64() + 30000;
-        while (!stopping_ && GetTickCount64() < deadline) {
+        const auto deadline = GetTickCount64() + 45000;
+        while (!stopping_.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
           if (gpu_.Ready()) { ok = true; break; }
           if (gpu_.Status() != "warming") break;
           Sleep(20);
         }
-        if (!ok && !stopping_) {
+        if (!ok && !stopping_.load(std::memory_order_acquire)) {
           try { ok = LoadFinalModel(); } catch (...) {}
         }
       } else {
         try { ok = LoadFinalModel(); } catch (...) {}
       }
-      if (notify) notify(ok);
-      if (ok && smart_correction_) polish_.Start(models, hotwords_);
+      if (notify && !stopping_.load(std::memory_order_acquire)) notify(ok);
+      if (ok && smart_correction_ && !stopping_.load(std::memory_order_acquire)) polish_.Start(models, hotwords_);
       {
         std::lock_guard<std::mutex> lock(mu_);
         final_ready_ = ok;
@@ -384,9 +397,11 @@ class SherpaRecognizer : public Recognizer {
   ~SherpaRecognizer() override {
     {
       std::lock_guard<std::mutex> lock(mu_);
-      stopping_ = true;
+      stopping_.store(true, std::memory_order_release);
+      if (active_live_job_) active_live_job_->aborted.store(true, std::memory_order_release);
       chunks_.clear();
     }
+    polish_cancelled_.store(true, std::memory_order_release);
     gpu_.CancelInFlight();
     polish_.CancelInFlight();
     work_.notify_all();
@@ -422,7 +437,7 @@ class SherpaRecognizer : public Recognizer {
     samples_.insert(samples_.end(), samples, samples + count);
     ToFloat(samples, count, stream_wave_);
     Feed(api_.accept_online, online_stream_, stream_wave_.data(), stream_wave_.size());
-    const std::string raw = ReadDraft(online_stream_, true);
+    const std::string raw = ReadDraft(online_stream_);
     if (!raw.empty()) {
       const auto wide = Utf8ToWide(raw);
       if (wide != stream_text_) stream_text_ = wide;
@@ -454,7 +469,8 @@ class SherpaRecognizer : public Recognizer {
     {
       std::lock_guard<std::mutex> lock(mu_);
       source = pending_polish_text_;
-      if (!smart_correction_ || source.empty() || !warning_.empty() || !MayChangeTranscript(source)) {
+      if (!smart_correction_ || !pending_polish_eligible_ || source.empty() ||
+          polish_cancelled_.load(std::memory_order_acquire) || !MayChangeTranscript(source)) {
         return partial_;
       }
       can_run = use_polish_ || polish_.BeginUtterance() || polish_.Draining();
@@ -462,15 +478,17 @@ class SherpaRecognizer : public Recognizer {
     std::string outcome = "unavailable";
     ULONGLONG correction_ms = 0;
     std::string result = source;
-    if (can_run) {
+    if (can_run && !polish_cancelled_.load(std::memory_order_acquire)) {
       const auto start = GetTickCount64();
       try {
-        result = polish_.Correct(source, outcome, nullptr, 1500);
+        result = polish_.Correct(source, outcome, nullptr, 1500, &polish_cancelled_);
       } catch (...) {
         outcome = "failed";
         result = source;
       }
       correction_ms = GetTickCount64() - start;
+    } else if (polish_cancelled_.load(std::memory_order_acquire)) {
+      outcome = "cancelled";
     } else {
       outcome = polish_.Status();
     }
@@ -487,16 +505,19 @@ class SherpaRecognizer : public Recognizer {
   }
 
   void CancelPolish() override {
+    polish_cancelled_.store(true, std::memory_order_release);
     polish_.CancelInFlight();
   }
 
   void Reset() override {
-    gpu_.CancelInFlight();
+    polish_cancelled_.store(true, std::memory_order_release);
     polish_.CancelInFlight();
     std::unique_lock<std::mutex> lock(mu_);
+    if (active_live_job_) active_live_job_->aborted.store(true, std::memory_order_release);
+    if (decoding_) gpu_.CancelInFlight();
     DropCandidate();
     DropLivePreview();
-    work_.wait(lock, [this] { return stopping_ || (final_load_done_ && !final_ready_) || (!decoding_ && chunks_.empty()); });
+    work_.wait(lock, [this] { return stopping_.load(std::memory_order_acquire) || (final_load_done_ && !final_ready_) || (!decoding_ && chunks_.empty()); });
     if (final_load_done_ && !final_ready_) throw std::runtime_error("定稿模型加载失败，请重新准备。");
     if (ready_ && received_) {
       const auto* next = api_.create_online_stream(online_);
@@ -509,9 +530,13 @@ class SherpaRecognizer : public Recognizer {
     stream_tokens_.clear();
     seg_stream_start_ = 0;
     seg_start_sec_ = 0.0f;
+    last_live_done_ms_ = 0;
+    last_live_dur_ms_ = 0;
     partial_.clear();
     partial_dirty_ = false;
     pending_polish_text_.clear();
+    pending_polish_eligible_ = false;
+    polish_cancelled_.store(false, std::memory_order_release);
     warning_.clear();
     original_.clear();
     diagnostics_.clear();
@@ -538,12 +563,12 @@ class SherpaRecognizer : public Recognizer {
  private:
   void DropLivePreview() {
     live_gpu_text_.clear();
-    live_gpu_raw_.clear();
     live_gpu_samples_ = 0;
     live_gpu_last_sound_ = 0;
     live_gpu_stream_len_ = 0;
     live_gpu_end_sec_ = 0.0f;
     last_live_sound_ = 0;
+    last_live_done_ms_ = 0;
     live_gpu_job_.reset();
     // Remove any queued (not yet running) live preview job.
     chunks_.erase(std::remove_if(chunks_.begin(), chunks_.end(),
@@ -561,14 +586,9 @@ class SherpaRecognizer : public Recognizer {
     return tail;
   }
 
-  void ComposePartialLocked() {
-    std::string out;
-    for (const auto& job : committed_) {
-      if (job && job->ready && !job->text.empty()) AppendSegmentText(out, job->text);
-    }
-    std::string active;
+  std::string ActiveSegmentDraftLocked() const {
     if (!live_gpu_text_.empty()) {
-      active = live_gpu_text_;
+      std::string active = live_gpu_text_;
       std::string tail;
       if (!stream_tokens_.empty()) {
         tail = StreamTailAfter(live_gpu_end_sec_ + 0.04f);
@@ -577,12 +597,21 @@ class SherpaRecognizer : public Recognizer {
       }
       tail = StripSeamOverlap(active, tail);
       if (!tail.empty()) AppendSegmentText(active, tail);
-    } else if (!stream_tokens_.empty() && seg_start_sec_ > 0.0f) {
-      active = StreamTailAfter(seg_start_sec_);
-    } else if (stream_text_.size() > seg_stream_start_) {
-      active = WideToUtf8(stream_text_.substr(seg_stream_start_));
+      return active;
     }
-    AppendSegmentText(out, active);
+    if (!stream_tokens_.empty() && seg_start_sec_ > 0.0f) return StreamTailAfter(seg_start_sec_);
+    if (stream_text_.size() > seg_stream_start_) return WideToUtf8(stream_text_.substr(seg_stream_start_));
+    return {};
+  }
+
+  void ComposePartialLocked() {
+    std::string out;
+    for (const auto& job : committed_) {
+      if (!job) continue;
+      const std::string& seg = job->ready ? job->text : job->provisional_text;
+      if (!seg.empty()) AppendSegmentText(out, seg);
+    }
+    AppendSegmentText(out, ActiveSegmentDraftLocked());
     if (!out.empty() && out != partial_) {
       partial_ = std::move(out);
       partial_dirty_ = true;
@@ -594,25 +623,31 @@ class SherpaRecognizer : public Recognizer {
     if (!ready_ || !received_) { warning_ = "empty"; return {}; }
     if (finalizing_) return partial_;
     finalizing_ = true;
+    pending_polish_eligible_ = false;
+    polish_cancelled_.store(false, std::memory_order_release);
     if (!complete_capture) warning_ = kIncompleteCaptureWarning;
-    // Drop queued live previews. If a live preview is ALREADY in flight and
-    // covers every voiced sample in samples_, let it finish and promote it
-    // instead of aborting and re-decoding the same audio from scratch!
+    // Drop queued live previews. If a live preview from the CURRENT epoch is
+    // ALREADY in flight and covers every voiced sample in samples_, let it
+    // finish and promote it instead of aborting and re-decoding from scratch.
     chunks_.erase(std::remove_if(chunks_.begin(), chunks_.end(),
                                  [](const Job& j) { return j && j->live_preview; }),
                   chunks_.end());
     if (decoding_ && live_job_active_) {
-      const bool active_covers_all = active_live_snap_samples_ > 0 &&
+      const bool active_covers_all = active_live_epoch_ == segment_epoch_ &&
+                                     active_live_snap_samples_ > 0 &&
                                      pause_.LastSound() <= active_live_snap_samples_ &&
                                      pause_.QuietSlice(samples_, active_live_snap_samples_);
-      if (!active_covers_all) gpu_.CancelInFlight();
-      work_.wait(lock, [this] { return stopping_ || !live_job_active_; });
+      if (!active_covers_all) {
+        if (active_live_job_) active_live_job_->aborted.store(true, std::memory_order_release);
+        gpu_.CancelInFlight();
+      }
+      work_.wait(lock, [this] { return stopping_.load(std::memory_order_acquire) || !live_job_active_; });
     }
     if (pause_.PendingCut()) DropCandidate();
 
     // Zero-wait reuse: if the most recent GPU live preview already covers every
     // voiced frame in samples_ (only quiet frames arrived since), promote it!
-    const bool reuse_live = live_gpu_job_ && live_gpu_job_->ready && !live_gpu_raw_.empty() &&
+    const bool reuse_live = live_gpu_job_ && live_gpu_job_->ready && !live_gpu_job_->text.empty() &&
                             live_gpu_samples_ > 0 && pause_.LastSound() <= live_gpu_samples_ &&
                             pause_.QuietSlice(samples_, live_gpu_samples_);
     if (reuse_live) {
@@ -626,7 +661,7 @@ class SherpaRecognizer : public Recognizer {
         candidate_end_ = preview_end;
       }
       if (candidate_ && pause_.QuietRemainder(samples_)) {
-        work_.wait(lock, [this] { return stopping_ || candidate_->ready || (final_load_done_ && !final_ready_); });
+        work_.wait(lock, [this] { return stopping_.load(std::memory_order_acquire) || candidate_->ready || (final_load_done_ && !final_ready_); });
         if (candidate_->ready && !candidate_->text.empty()) {
           committed_.push_back(std::move(candidate_));
           samples_.clear();
@@ -638,7 +673,7 @@ class SherpaRecognizer : public Recognizer {
       }
       samples_.clear();
     }
-    work_.wait(lock, [this] { return stopping_ || (final_load_done_ && (!final_ready_ || (!decoding_ && chunks_.empty()))); });
+    work_.wait(lock, [this] { return stopping_.load(std::memory_order_acquire) || (final_load_done_ && (!final_ready_ || (!decoding_ && chunks_.empty()))); });
     if (!final_ready_) throw std::runtime_error("定稿模型加载失败，已保留当前草稿。");
     if (committed_.empty()) return {};
 
@@ -677,6 +712,7 @@ class SherpaRecognizer : public Recognizer {
       outcome = "identity";
     } else if (warning_.empty()) {
       if (!run_polish) {
+        pending_polish_eligible_ = true;
         outcome = "deferred";
       } else if (use_polish_ || polish_.BeginUtterance() || polish_.Draining()) {
         const auto start = GetTickCount64();
@@ -769,14 +805,18 @@ class SherpaRecognizer : public Recognizer {
       candidate_end_ = 0;
       return;
     }
-    if (live_gpu_job_ && live_gpu_job_->ready && !live_gpu_raw_.empty() && live_gpu_samples_ == count) {
+    if (live_gpu_job_ && live_gpu_job_->ready && !live_gpu_job_->text.empty() &&
+        live_gpu_samples_ > 0 && live_gpu_samples_ <= count &&
+        pause_.QuietSlice(samples_, live_gpu_samples_, count)) {
       committed_.push_back(live_gpu_job_);
       DropCandidate();
       return;
     }
     DropCandidate();
     if (std::any_of(samples_.begin(), samples_.begin() + count, [](auto x) { return x > 8 || x < -8; })) {
-      committed_.push_back(Schedule(count, retry_short, at_pause));
+      auto job = Schedule(count, retry_short, at_pause);
+      job->provisional_text = ActiveSegmentDraftLocked();
+      committed_.push_back(std::move(job));
     }
   }
 
@@ -786,7 +826,11 @@ class SherpaRecognizer : public Recognizer {
       auto cut = pause_precompute_ ? pause_.Scan(samples_, confirmed_speech_ > offset ? confirmed_speech_ - offset : 0) : 0;
       bool at_pause = cut != 0;
       if (!cut && samples_.size() > SpeechPause::segment_limit) {
-        cut = pause_precompute_ ? pause_.PreviewEnd() : 0;
+        if (pause_precompute_) {
+          const auto pending = pause_.PendingCut();
+          if (pending > 0 && pending <= samples_.size()) cut = pending;
+          else cut = pause_.PreviewEnd();
+        }
         at_pause = cut != 0;
         if (!cut) {
           const auto part = SegmentAudio(samples_).front();
@@ -795,6 +839,10 @@ class SherpaRecognizer : public Recognizer {
         }
       }
       if (!cut) break;
+      if (live_job_active_ && active_live_job_) {
+        active_live_job_->aborted.store(true, std::memory_order_release);
+        gpu_.CancelInFlight();
+      }
       Commit(cut, false, at_pause);
       samples_.erase(samples_.begin(), samples_.begin() + cut);
       seg_stream_start_ = stream_text_.size();
@@ -857,8 +905,8 @@ class SherpaRecognizer : public Recognizer {
       Job job;
       {
         std::unique_lock<std::mutex> lock(mu_);
-        work_.wait(lock, [this] { return stopping_ || !chunks_.empty(); });
-        if (stopping_) return;
+        work_.wait(lock, [this] { return stopping_.load(std::memory_order_acquire) || !chunks_.empty(); });
+        if (stopping_.load(std::memory_order_acquire)) return;
         if (!decoded_) {
           use_gpu_ = use_gpu_ || gpu_.Ready();
           use_polish_ = use_polish_ || polish_.Ready();
@@ -869,20 +917,27 @@ class SherpaRecognizer : public Recognizer {
         decoding_ = true;
         live_job_active_ = job->live_preview;
         active_live_snap_samples_ = job->live_preview ? job->snap_samples : 0;
+        active_live_epoch_ = job->live_preview ? job->segment_epoch : 0;
+        active_live_job_ = job->live_preview ? job : nullptr;
         samples = std::move(job->pcm);
       }
       std::string text;
       bool recovered_short_word = false;
       bool gpu_ok = false;
+      bool gpu_lost = false;
       const auto start = GetTickCount64();
       try {
         ToFloat(samples.data(), samples.size(), wave);
         if (!job->retry_short) std::vector<std::int16_t>().swap(samples);
         wave.resize(wave.size() + job->padding, 0.0f);
         if (use_gpu_ && job->try_gpu) {
-          try { text = gpu_.Decode(wave, &gpu_ok); } catch (...) { text.clear(); gpu_ok = false; }
+          const auto* abort_flag = job->live_preview ? &job->aborted : nullptr;
+          try { text = gpu_.Decode(wave, &gpu_ok, abort_flag); } catch (...) { text.clear(); gpu_ok = false; }
           if (HasUnknownSpeech(text)) { text.clear(); gpu_ok = false; }
           job->gpu = gpu_ok && !text.empty();
+          if (!gpu_ok && (!abort_flag || !abort_flag->load(std::memory_order_acquire)) && !gpu_.Ready()) {
+            gpu_lost = true;
+          }
         }
         // Live previews are strictly GPU-only; never burn CPU threads mid-speech!
         // Committed jobs only fall back to CPU if GPU actually failed/unavailable,
@@ -906,6 +961,7 @@ class SherpaRecognizer : public Recognizer {
 
       {
         std::unique_lock<std::mutex> lock(mu_);
+        if (gpu_lost) use_gpu_ = false;
         const auto elapsed = GetTickCount64() - start;
         job->decode_ms = elapsed;
         if (job->live_preview) {
@@ -915,7 +971,6 @@ class SherpaRecognizer : public Recognizer {
               job->segment_epoch == segment_epoch_) {
             job->text = text;
             job->ready = true;
-            live_gpu_raw_ = text;
             live_gpu_text_ = StripLiveTrailingPeriod(text);
             live_gpu_samples_ = job->snap_samples;
             live_gpu_last_sound_ = job->snap_last_sound;
@@ -926,6 +981,8 @@ class SherpaRecognizer : public Recognizer {
           }
           live_job_active_ = false;
           active_live_snap_samples_ = 0;
+          active_live_epoch_ = 0;
+          active_live_job_.reset();
         } else {
           job->text = std::move(text);
           job->recovered = recovered_short_word;
@@ -938,17 +995,17 @@ class SherpaRecognizer : public Recognizer {
     }
   }
 
-  std::string ReadDraft(const SherpaOnnxOnlineStream* stream, bool primary = false) {
+  std::string ReadDraft(const SherpaOnnxOnlineStream* stream) {
     if (!api_.online_ready(online_, stream)) return {};
     do { api_.decode_online(online_, stream); } while (api_.online_ready(online_, stream));
     const auto* result = api_.online_result(online_, stream);
     if (!result) return {};
-    if (primary && result->timestamps && result->count >= 2) {
+    if (result->timestamps && result->count >= 2) {
       const auto seconds = result->timestamps[result->count - 2];
       if (seconds >= 0 && seconds <= kMaxRecordingSeconds)
         confirmed_speech_ = static_cast<std::size_t>(seconds * kRecordingSampleRate);
     }
-    if (primary && result->timestamps && result->tokens_arr && result->count > 0) {
+    if (result->timestamps && result->tokens_arr && result->count > 0) {
       stream_tokens_.clear();
       stream_tokens_.reserve(static_cast<std::size_t>(result->count));
       for (int32_t i = 0; i < result->count; ++i) {
@@ -991,14 +1048,17 @@ class SherpaRecognizer : public Recognizer {
   float seg_start_sec_ = 0.0f;
   std::string partial_;
   bool partial_dirty_ = false;
-  std::string live_gpu_text_, live_gpu_raw_;
+  std::string live_gpu_text_;
   std::size_t live_gpu_samples_ = 0, live_gpu_last_sound_ = 0, live_gpu_stream_len_ = 0, last_live_sound_ = 0;
   std::size_t active_live_snap_samples_ = 0;
+  std::uint64_t active_live_epoch_ = 0;
   float live_gpu_end_sec_ = 0.0f;
   ULONGLONG last_live_done_ms_ = 0, last_live_dur_ms_ = 0;
-  Job live_gpu_job_;
+  Job live_gpu_job_, active_live_job_;
   std::uint64_t segment_epoch_ = 0;
   std::string pending_polish_text_;
+  bool pending_polish_eligible_ = false;
+  std::atomic<bool> polish_cancelled_{false};
   ULONGLONG last_decode_ms_ = 0;
   std::size_t last_accelerated_ = 0, last_segments_ = 0;
   std::string warning_;
@@ -1010,7 +1070,8 @@ class SherpaRecognizer : public Recognizer {
   std::size_t candidate_end_ = 0, confirmed_speech_ = 0;
   std::thread decode_thread_;
   size_t received_ = 0;
-  bool stopping_ = false, decoding_ = false, live_job_active_ = false, finalizing_ = false, forced_ = false;
+  std::atomic<bool> stopping_{false};
+  bool decoding_ = false, live_job_active_ = false, finalizing_ = false, forced_ = false;
 };
 
 #endif

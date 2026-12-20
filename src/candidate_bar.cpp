@@ -233,7 +233,7 @@ void CandidateBar::Layout() {
   SelectObject(dc,old); DeleteObject(font); ReleaseDC(hwnd_,dc);
   const auto placed=PlacePopup(caret_,window_,work,x+pad+settings,height,UiPx(5,dpi_),UiPx(16,dpi_));
   const auto colors=UiPalette(skin_);
-  UiPlaceWindow(hwnd_,placed,dpi_,colors.radius,&colors);
+  UiPlaceWindow(hwnd_,placed,dpi_,colors.radius,&colors,dwm_chrome_);
   SetWindowTextW(hwnd_,(accessible+L"设置").c_str());
   NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,hwnd_,OBJID_WINDOW,CHILDID_SELF);
   NotifyWinEvent(EVENT_OBJECT_REORDER,hwnd_,OBJID_CLIENT,CHILDID_SELF);

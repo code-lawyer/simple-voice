@@ -9,9 +9,9 @@
 
 ConfirmBox::~ConfirmBox() {
   hook_ = nullptr;
+  if (HWND window = hwnd()) DestroyWindow(window);
   ReleaseFonts();
   backbuffer_.Release();
-  if (HWND window = hwnd()) DestroyWindow(window);
 }
 
 void ConfirmBox::EnsureFonts() {
@@ -259,6 +259,7 @@ void ConfirmBox::Hide() {
   smoothed_level_ = 0.0f;
   audio_level_ = 0;
   backbuffer_clean_ = false;
+  backbuffer_.Release();
   notice_.clear();
   notice_until_ = 0;
   if (window && IsWindowVisible(window)) ShowWindow(window, SW_HIDE);
@@ -413,7 +414,7 @@ void ConfirmBox::Paint() {
   // Ultra-fast partial repaint for live 12.5 Hz audio meter ticks: skips border,
   // icon, and body text redraws completely (~0.02 ms per tick).
   const RECT meter_bounds = MeterRect(client.right);
-  const bool meter_only = backbuffer_clean_ && phase_ == Phase::Listening && !error_ &&
+  const bool meter_only = frame.reused() && backbuffer_clean_ && phase_ == Phase::Listening && !error_ &&
                           dirty.left >= meter_bounds.left && dirty.top >= meter_bounds.top &&
                           dirty.right <= meter_bounds.right && dirty.bottom <= meter_bounds.bottom;
   if (meter_only) {
@@ -575,11 +576,18 @@ LRESULT CALLBACK ConfirmBox::Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
     if (message == WM_PAINT) { self->Paint(); return 0; }
     if (message == WM_ERASEBKGND) return 1;
     if (message == WM_DPICHANGED) {
-      self->dpi_ = HIWORD(wp); self->Layout();
+      self->dpi_ = HIWORD(wp);
+      self->held_height_ = 0;
+      self->shrink_deadline_ = 0;
+      self->backbuffer_clean_ = false;
+      if (IsWindowVisible(hwnd)) self->Layout();
       if (self->hook_) self->hook_(hwnd, message, wp, lp, self->hook_self_);
       return 0;
     }
     if (message == WM_DISPLAYCHANGE) {
+      self->held_height_ = 0;
+      self->shrink_deadline_ = 0;
+      self->backbuffer_clean_ = false;
       if (IsWindowVisible(hwnd)) self->Layout();
       if (self->hook_) self->hook_(hwnd, message, wp, lp, self->hook_self_);
       return 0;

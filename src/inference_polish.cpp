@@ -44,7 +44,7 @@ class Polish final:public InferenceBackend {
   std::filesystem::path model_path;
   std::vector<std::pair<size_t,ggml_backend_dev_t>> candidates;
 
-  std::string Generate(const std::string& text,const std::string& hints) {
+  std::string Generate(const std::string& text,const std::string& hints,bool check_cancel=true) {
     const auto prompt=DictationPrompt(text,hints);
     // Keep prompt strictly inside cp.n_batch (1536) leaving >= 512 tokens in
     // n_ctx (2048) for generation; never submit a batch larger than cp.n_batch.
@@ -60,7 +60,7 @@ class Polish final:public InferenceBackend {
     for(int i=0;i<384;++i) {
       // Release the only correction channel at the next token boundary.
       // Never return a partial generation, even if it resembles valid text.
-      if(cancelled && InterlockedCompareExchange(cancelled,0,0))return {};
+      if(check_cancel && cancelled && InterlockedCompareExchange(cancelled,0,0))return {};
       llama_batch batch{};
       batch.n_tokens=n;
       batch.token=tokens.data();
@@ -134,7 +134,7 @@ class Polish final:public InferenceBackend {
     const std::string input="请检查这个文件，先不要提交。";
     for(int trial=0;trial<4;++trial) {
       const auto start=GetTickCount64();
-      auto result=Generate(input,{});
+      auto result=Generate(input,{},false);
       if(!SafeCorrection(input,result))throw std::runtime_error("probe-content");
       if(trial && GetTickCount64()-start<=450)return devices[0]?"gpu":"cpu";
     }

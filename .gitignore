@@ -1,28 +1,8 @@
 build/
-build-review/
-build-verify/
-build-ui/
-build-next/
-build-skins/
-build-dev/
-build-release/
+build-*/
 dist/
 .downloads/
 models/
 third_party/sherpa-onnx/
-.superpowers/
-
 .worktrees/
-
-# Machine-specific audits and research notes remain local.
-/docs/2026-*.md
-/RESEARCH.md
-.impeccable/
-/docs/design/skin-directions.md
-/docs/design/skins/skin-comparison.jpg
-
-
-build-professional/
-
-# Recoverable local archive of superseded planning and machine-specific notes.
 /.local-archive/

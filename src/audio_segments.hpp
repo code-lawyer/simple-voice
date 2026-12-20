@@ -114,10 +114,12 @@ class SpeechPause {
   bool HasSound() const { return last_sound_ > 0; }
   std::size_t LastSound() const { return last_sound_; }
   std::size_t QuietTailSamples() const { return last_sound_ && cursor_ > last_sound_ ? cursor_ - last_sound_ : 0; }
-  bool QuietSlice(const std::vector<std::int16_t>& pcm, std::size_t from) {
-    if (from >= pcm.size()) return true;
-    for (std::size_t pos = from; pos < pcm.size(); pos += frame) {
-      const auto n = std::min(frame, pcm.size() - pos);
+  bool QuietSlice(const std::vector<std::int16_t>& pcm, std::size_t from,
+                  std::size_t to = std::numeric_limits<std::size_t>::max()) {
+    const std::size_t limit = std::min(pcm.size(), to);
+    if (from >= limit) return true;
+    for (std::size_t pos = from; pos < limit; pos += frame) {
+      const auto n = std::min(frame, limit - pos);
       if (!IsQuietFrame(pcm.data() + pos, n, false)) return false;
     }
     return true;

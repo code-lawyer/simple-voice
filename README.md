@@ -123,12 +123,12 @@ Windows 本地拼音与中英语音输入法。干净的界面，明确的确认
 - **应用仍显示旧版**：已打开的应用可能保留旧 DLL，重启 Windows 后统一刷新。
 
 已知限制：很短的英语数字可能漏识别；噪声中文数字有时中文优先配置更好；纯词库整句候选仍有歧义。
-仅 v1.0.0 正式版允许未签名发布。真人麦克风、浏览器/Codex 实际编辑、物理跨屏、屏幕阅读器及完整 Windows 兼容矩阵仍待现场验收。当前不支持 32 位应用、ARM64、macOS 或 Linux；特殊控件、游戏及跨权限输入未完成兼容验证。
+v1.1.0 正式版当前以未签名方式发布。真人麦克风、浏览器/Codex 实际编辑、物理跨屏、屏幕阅读器及完整 Windows 兼容矩阵仍待现场验收。当前不支持 32 位应用、ARM64、macOS 或 Linux；特殊控件、游戏及跨权限输入未完成兼容验证。
 提交问题请注明版本、Windows 与应用、步骤；不要上传私密录音或个人词库。
 
 ## 开发与许可
 
-[构建和测试](https://github.com/code-lawyer/simple-voice/blob/main/docs/development.md) · [统一产品方案](https://github.com/code-lawyer/simple-voice/blob/main/PRODUCT.md) · [当前发行计划](https://github.com/code-lawyer/simple-voice/blob/main/docs/plans/public-release-sprint.md)
+[构建和测试](https://github.com/code-lawyer/simple-voice/blob/main/docs/development.md) · [统一产品方案](https://github.com/code-lawyer/simple-voice/blob/main/PRODUCT.md) · [视觉规范](https://github.com/code-lawyer/simple-voice/blob/main/DESIGN.md)
 
 代码使用 [Apache-2.0](LICENSE)。第三方代码、数据和模型分别遵循其原有许可，
 详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。感谢 Rime、sherpa-onnx、Qwen、

@@ -28,13 +28,15 @@ class Speech final:public InferenceBackend {
   std::string model_name;
   volatile LONG* cancelled=nullptr;
   bool is_17b=false;
+  bool in_probe=false;
   std::vector<std::string> vocabulary;
   std::vector<const char*> names;
   std::vector<std::pair<uint64_t,transcribe_device_t>> devices;
 
   static bool AbortCheck(void* userdata) {
-    auto* flag = static_cast<volatile LONG*>(userdata);
-    return flag != nullptr && InterlockedCompareExchange(flag, 0, 0) != 0;
+    auto* self = static_cast<Speech*>(userdata);
+    if (!self || self->in_probe || !self->cancelled) return false;
+    return InterlockedCompareExchange(self->cancelled, 0, 0) != 0;
   }
 
   static constexpr size_t kCanonicalBuckets[] = {
@@ -117,7 +119,7 @@ class Speech final:public InferenceBackend {
       params.n_ctx=2048;
       if(transcribe_open((root/model_name).u8string().c_str(),&load,&params,&session)!=TRANSCRIBE_OK)
         continue;
-      if(cancelled) transcribe_set_abort_callback(session, &Speech::AbortCheck, const_cast<LONG*>(cancelled));
+      if(cancelled) transcribe_set_abort_callback(session, &Speech::AbortCheck, this);
       try {return CheckAudio();}
       catch(...) {failure=std::current_exception();transcribe_close(session);session=nullptr;}
     }
@@ -127,17 +129,21 @@ class Speech final:public InferenceBackend {
   std::string WakeSession() {
     // Single lightweight GPU wake pass; never kill a verified session on brief
     // background contention during an idle wake ping.
+    struct ProbeGuard { bool& flag; ~ProbeGuard() { flag = false; } } guard{in_probe};
+    in_probe = true;
     std::ifstream input(root/"probe.pcm",std::ios::binary);
     std::vector<int16_t> pcm(16000*2);
     input.read(reinterpret_cast<char*>(pcm.data()),pcm.size()*sizeof(int16_t));
     pcm.resize(input.gcount()/sizeof(int16_t));
-    if(pcm.empty())return "gpu";
+    if(pcm.empty())return is_17b ? "gpu-1.7b" : "gpu";
     std::vector<float> wave(pcm.size());
     for(size_t i=0;i<pcm.size();++i)wave[i]=pcm[i]/32768.f;
     try { Transcribe(wave.data(),static_cast<int>(wave.size()),true); } catch(...) {}
     return is_17b ? "gpu-1.7b" : "gpu";
   }
   std::string CheckAudio() {
+    struct ProbeGuard { bool& flag; ~ProbeGuard() { flag = false; } } guard{in_probe};
+    in_probe = true;
     // Generated locally during preparation by Windows speech synthesis.
     std::ifstream input(root/"probe.pcm",std::ios::binary);
     std::vector<int16_t> pcm(16000*5);

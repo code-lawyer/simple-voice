@@ -347,7 +347,7 @@ Simple Voice 的原生 Windows 浮层以可读文字和明确状态形成干净�
 
 截图和注入的高对比度分支验证用于核对原生外观与键盘可达性，不替代 DWM 非客户区、真实缩放切换、物理多显示器、真人麦克风或完整屏幕阅读器验收。
 
-品牌资源静态预览见 `docs/design/brand/sound-core-preview.png`，本机 Windows 任务栏实际展示见 `docs/design/brand/windows-taskbar.png`，资源来源与复现方法见 `docs/design/brand/README.md`。`rc.4` 的终端兼容验证另见 [`rc.4` 验证记录](docs/releases/v0.2.0-rc.4-validation.md)。
+品牌资源静态预览见 `docs/design/brand/sound-core-preview.png`，本机 Windows 任务栏实际展示见 `docs/design/brand/windows-taskbar.png`，资源来源与复现方法见 `docs/design/brand/README.md`。
 
 先前「中 简体」未显示品牌的故障范围收敛到旧注册与配置刷新链路：更换图标、索引或仅重启 `TextInputHost` 均未解决，清理并刷新配置后恢复。仅写回旧镜像未立即复现，不能把单个 HKCU 键认定为唯一根因。静态资源预览、注册成功与真实任务栏显示继续分开验证。
 

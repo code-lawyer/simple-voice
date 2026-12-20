@@ -7,21 +7,6 @@
 bool HasUnknownSpeech(const std::string& text) {
   return text.find("<unk>")!=std::string::npos || text.find("< unk >")!=std::string::npos;
 }
-bool HasMixedChineseEnglish(const std::string& text) {
-  bool chinese=false,english=false;
-  for(wchar_t ch:Utf8ToWide(text)) {
-    chinese|=ch>=0x3400 && ch<=0x9fff;
-    english|=(ch>=L'A' && ch<=L'Z') || (ch>=L'a' && ch<=L'z');
-    if(chinese && english)return true;
-  }
-  return false;
-}
-// The GPU quantization can change a word boundary inside a quotation, or
-// the case and punctuation of mixed scripts. Decode those segments on CPU.
-bool NeedsReferenceDecode(const std::string& text) {
-  return HasMixedChineseEnglish(text) ||
-      Utf8ToWide(text).find_first_of(L"\"“”‘’「」『』《》")!=std::wstring::npos;
-}
 namespace {
 std::wstring Content(const std::wstring& text) {
   std::wstring result;

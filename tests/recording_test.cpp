@@ -1,7 +1,6 @@
 #include "harness.hpp"
 #include "recording.hpp"
 #include "capture_buffer.hpp"
-#include "live_draft.hpp"
 #include "resample.hpp"
 #include "session.hpp"
 #include <limits>
@@ -42,31 +41,25 @@ void Resample48kTo16kKeepsDuration() {
 }
 
 void ColdBufferPreservesOrderAndAcceptedPrefix() {
-  LiveDraft draft;
-  CHECK(draft.Update({L"现在",L"",L""}) && draft.text()==L"现在");
-  CHECK(draft.Update({L"",L"现在开始",L""}) && draft.text()==L"现在开始");
-  CHECK(!draft.Update({L"现在开",L"",L""}) && draft.text()==L"现在开始");
-  CHECK(!draft.Update({L"现在开始",L"现在开始 A",L""}) && draft.text()==L"现在开始");
-  CHECK(draft.Update({L"",L"",L"现在开始 A"}) && draft.text()==L"现在开始 A");
   CaptureBuffer buffer;
   std::vector<std::int16_t> published,block;
   const std::int16_t first[]{31,32,33}, second[]{41,42};
   CHECK(buffer.Write(first,3).samples==3);
-  CHECK(buffer.Read(block) && block==std::vector<std::int16_t>(first,first+3));
+  CHECK(buffer.ReadCoalesced(block,3) && block==std::vector<std::int16_t>(first,first+3));
   CHECK(buffer.Write(second,2).samples==2);
   std::vector<std::int16_t> tail(CaptureBuffer::capacity);
   for(std::size_t i=0;i<tail.size();++i)tail[i]=static_cast<std::int16_t>(i%30000);
   const auto result=buffer.Write(tail.data(),tail.size());
   CHECK(result.full && result.samples==CaptureBuffer::capacity-2);
   CHECK(buffer.Write(first,3).samples==0);
-  while(buffer.Read(block))published.insert(published.end(),block.begin(),block.end());
+  while(buffer.ReadCoalesced(block))published.insert(published.end(),block.begin(),block.end());
   std::vector<std::int16_t> expected(second,second+2);
   expected.insert(expected.end(),tail.begin(),tail.end()-2);
   CHECK(published==expected);
   CaptureBuffer discarded;
   CHECK(discarded.Write(first,3).samples==3);
   discarded.Discard();
-  CHECK(discarded.discarded() && !discarded.Read(block));
+  CHECK(discarded.discarded() && !discarded.ReadCoalesced(block));
   CaptureBuffer coalesced;
   CHECK(coalesced.Write(first,3).samples==3);
   CHECK(coalesced.Write(second,2).samples==2);

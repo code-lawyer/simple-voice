@@ -469,9 +469,13 @@ class UiCachedDib {
   UiCachedDib(const UiCachedDib&) = delete;
   UiCachedDib& operator=(const UiCachedDib&) = delete;
 
-  bool Ensure(HDC reference, int width, int height) {
+  bool Ensure(HDC reference, int width, int height, bool* reused = nullptr) {
     const int w = std::max(1, width), h = std::max(1, height);
-    if (buffer_ && bitmap_ && bits_ && width_ == w && height_ == h) return true;
+    if (buffer_ && bitmap_ && bits_ && width_ == w && height_ == h) {
+      if (reused) *reused = true;
+      return true;
+    }
+    if (reused) *reused = false;
     Release();
     buffer_ = CreateCompatibleDC(reference);
     BITMAPINFO info{};
@@ -534,8 +538,9 @@ class UiPaintFrame {
     GetClientRect(hwnd_, &rect_);
     const int w = std::max(1L, rect_.right);
     const int h = std::max(1L, rect_.bottom);
-    if (cache_ && cache_->Ensure(target_, w, h)) return;
+    if (cache_ && cache_->Ensure(target_, w, h, &reused_)) return;
     cache_ = nullptr;
+    reused_ = false;
     buffer_ = CreateCompatibleDC(target_);
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -565,12 +570,14 @@ class UiPaintFrame {
   HDC dc() const { return cache_ ? cache_->dc() : (old_ ? buffer_ : target_); }
   RECT rect() const { return rect_; }
   RECT dirty() const { return paint_.rcPaint; }
+  bool reused() const { return cache_ != nullptr && reused_; }
   UiCanvas canvas() const {
     return cache_ ? cache_->canvas() : UiCanvas(bits_, std::max(1L, rect_.right), std::max(1L, rect_.bottom));
   }
  private:
   HWND hwnd_; PAINTSTRUCT paint_{}; RECT rect_{};
   UiCachedDib* cache_ = nullptr;
+  bool reused_ = false;
   HDC target_ = nullptr, buffer_ = nullptr; HBITMAP bitmap_ = nullptr; HGDIOBJ old_ = nullptr;
   std::uint32_t* bits_ = nullptr;
 };

@@ -190,6 +190,8 @@ function Initialize-InferencePacks {
     Write-Host '本地语音资源按设备能力准备。旗舰显卡识别（1.7B）约 1.44 GiB（轻量 0.6B 约 633 MiB），智能纠错（4B）约 2.56 GiB。'
     $transferFailed = $false
     $asrReady = $false
+    $asr17bError = $null
+    $asr17bTransferFailed = $false
     # Prefer flagship 1.7B ASR on GPUs with >= 2.6 GiB VRAM; fall back to 0.6B automatically.
     $ordered = @()
     foreach ($id in @('asr_17b','asr','polish')) {
@@ -202,11 +204,28 @@ function Initialize-InferencePacks {
       if (-not ($capacity -band $flag)) { Write-Host "Skipping $($pack.id) on this device."; continue }
       try {
         Install-InferencePack $pack $helper
-        if ($pack.id -eq 'asr_17b' -or $pack.id -eq 'asr') { $asrReady = $true }
+        if ($pack.id -eq 'asr_17b' -or $pack.id -eq 'asr') {
+          $asrReady = $true
+          if ($pack.id -eq 'asr' -and $asr17bError) {
+            Write-Host "Flagship 1.7B unavailable ($asr17bError); using 0.6B GPU ASR fallback."
+            $asr17bError = $null
+            $asr17bTransferFailed = $false
+          }
+        }
       } catch {
-        if ($_.Exception.Message -like '*Download interrupted*') { $transferFailed = $true }
-        Write-Output "$($pack.id) - $($_.Exception.Message)"
+        $interrupted = $_.Exception.Message -like '*Download interrupted*'
+        if ($pack.id -eq 'asr_17b') {
+          $asr17bError = "$($pack.id) - $($_.Exception.Message)"
+          $asr17bTransferFailed = $interrupted
+        } else {
+          if ($interrupted) { $transferFailed = $true }
+          Write-Output "$($pack.id) - $($_.Exception.Message)"
+        }
       }
+    }
+    if (-not $asrReady -and $asr17bError) {
+      if ($asr17bTransferFailed) { $transferFailed = $true }
+      Write-Output $asr17bError
     }
     $marker = Get-InferenceChildPath '.downloads/inference-retry.pending'
     if (-not $Offline -and -not $transferFailed -and [IO.File]::Exists($marker)) {
