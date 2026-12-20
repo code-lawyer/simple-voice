@@ -67,4 +67,10 @@ void ColdBufferPreservesOrderAndAcceptedPrefix() {
   CHECK(discarded.Write(first,3).samples==3);
   discarded.Discard();
   CHECK(discarded.discarded() && !discarded.Read(block));
+  CaptureBuffer coalesced;
+  CHECK(coalesced.Write(first,3).samples==3);
+  CHECK(coalesced.Write(second,2).samples==2);
+  std::vector<std::int16_t> merged;
+  CHECK(coalesced.ReadCoalesced(merged,10) && merged.size()==5 &&
+        merged[0]==31 && merged[2]==33 && merged[3]==41 && merged[4]==42);
 }

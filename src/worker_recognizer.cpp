@@ -15,20 +15,23 @@ class WorkerRecognizer final:public Recognizer {
  public:
   ~WorkerRecognizer() override {
     Cancel(); if(process_) WaitForSingleObject(process_,3000);
-    Close(input_);Close(output_);Close(reply_readable_);Close(final_ready_);Close(process_);Close(job_);
+    Close(input_);Close(output_);Close(reply_readable_);Close(final_ready_);Close(cancel_polish_);Close(process_);Close(job_);
   }
   bool Start(const std::wstring& executable,const std::string& root,const ModelSettings& settings,
              unsigned timeout,std::string& error,const std::atomic<bool>* cancel_loading,ModelStartup startup_mode) {
     cancel_loading_=cancel_loading;
     SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};
-    HANDLE child_in=nullptr,child_out=nullptr,child_signal=nullptr,child_final=nullptr,discard=nullptr,thread=nullptr;
+    HANDLE child_in=nullptr,child_out=nullptr,child_signal=nullptr,child_final=nullptr,child_cancel_polish=nullptr,discard=nullptr,thread=nullptr;
     std::vector<unsigned char> attributes;
-    auto cleanup=[&] { Close(child_in);Close(child_out);Close(child_signal);Close(child_final);Close(discard);Close(thread); };
+    auto cleanup=[&] { Close(child_in);Close(child_out);Close(child_signal);Close(child_final);Close(child_cancel_polish);Close(discard);Close(thread); };
     reply_readable_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     final_ready_=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    cancel_polish_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if (!final_ready_ || !DuplicateHandle(GetCurrentProcess(),final_ready_,GetCurrentProcess(),&child_final,
         EVENT_MODIFY_STATE,TRUE,0) || !reply_readable_ || !DuplicateHandle(GetCurrentProcess(), reply_readable_, GetCurrentProcess(),
         &child_signal, EVENT_MODIFY_STATE, TRUE, 0) ||
+        !cancel_polish_ || !DuplicateHandle(GetCurrentProcess(), cancel_polish_, GetCurrentProcess(),
+        &child_cancel_polish, SYNCHRONIZE, TRUE, 0) ||
         !CreatePipe(&child_in,&input_,&security,65536) || !CreatePipe(&output_,&child_out,&security,65536)) {
       cleanup();error="无法建立模型进程通信。";return false;
     }
@@ -42,7 +45,7 @@ class WorkerRecognizer final:public Recognizer {
     SIZE_T bytes=0;InitializeProcThreadAttributeList(nullptr,1,0,&bytes);attributes.resize(bytes);
     auto* list=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
     if(!InitializeProcThreadAttributeList(list,1,0,&bytes)) {cleanup();error="无法准备模型进程。";return false;}
-    HANDLE handles[]={child_in,child_out,discard,child_signal,child_final};
+    HANDLE handles[]={child_in,child_out,discard,child_signal,child_final,child_cancel_polish};
     bool ok=UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,sizeof(handles),nullptr,nullptr)!=FALSE;
     STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.lpAttributeList=list;
     startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;startup.StartupInfo.hStdInput=discard;
@@ -50,7 +53,8 @@ class WorkerRecognizer final:public Recognizer {
     std::wstring command=L"\""+executable+L"\" "+std::to_wstring(reinterpret_cast<std::uintptr_t>(child_in))+
       L" "+std::to_wstring(reinterpret_cast<std::uintptr_t>(child_out))+
       L" "+std::to_wstring(reinterpret_cast<std::uintptr_t>(child_signal))+
-      L" "+std::to_wstring(reinterpret_cast<std::uintptr_t>(child_final));
+      L" "+std::to_wstring(reinterpret_cast<std::uintptr_t>(child_final))+
+      L" "+std::to_wstring(reinterpret_cast<std::uintptr_t>(child_cancel_polish));
     const auto directory=std::filesystem::path(executable).parent_path().wstring();
     PROCESS_INFORMATION process{};
     if(ok)ok=CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,TRUE,
@@ -106,6 +110,26 @@ class WorkerRecognizer final:public Recognizer {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     partial_=response[0];original_=response[1];warning_=response[2];diagnostics_=response[3];return partial_;
   }
+  std::string FinalizeSpeech(bool complete_capture) override {
+    std::lock_guard<std::mutex> rpc_lock(rpc_mutex_);
+    const auto response=Request(model_worker::FinalizeSpeech,complete_capture?"":"incomplete",120000);
+    std::lock_guard<std::mutex> cache_lock(cache_mutex_);
+    partial_=response[0];original_=response[1];warning_=response[2];diagnostics_=response[3];return partial_;
+  }
+  std::string PolishLast(bool* changed) override {
+    if (changed) *changed = false;
+    std::lock_guard<std::mutex> rpc_lock(rpc_mutex_);
+    const auto response = Request(model_worker::Polish, {}, 15000);
+    std::lock_guard<std::mutex> cache_lock(cache_mutex_);
+    partial_ = response[0];
+    if (changed) *changed = (response[1] == "1");
+    if (!response[2].empty()) warning_ = response[2];
+    if (!response[3].empty()) diagnostics_ = response[3];
+    return partial_;
+  }
+  void CancelPolish() override {
+    if (cancel_polish_) SetEvent(cancel_polish_);
+  }
   void Reset() override {
     std::lock_guard<std::mutex> rpc_lock(rpc_mutex_);
     Request(model_worker::Reset,{},15000);
@@ -157,12 +181,13 @@ class WorkerRecognizer final:public Recognizer {
       if(model_worker::Fields(data,1,result)) {Cancel();throw std::runtime_error(result[0]);}
       fail("模型无法加载，请选择对应型号的完整模型文件夹。");
     }
-    const auto count=operation==model_worker::Finalize?4:3;
+    const auto count=(operation==model_worker::Finalize || operation==model_worker::FinalizeSpeech ||
+                      operation==model_worker::Polish)?4:3;
     if(response.operation!=operation || !model_worker::Fields(data,count,result))fail("模型进程返回格式不正确。");
     return result;
   }
   HANDLE process_=nullptr,job_=nullptr,input_=nullptr,output_=nullptr;
-  HANDLE reply_readable_=nullptr,final_ready_=nullptr;
+  HANDLE reply_readable_=nullptr,final_ready_=nullptr,cancel_polish_=nullptr;
   std::atomic<bool> cancelled_{false};
   const std::atomic<bool>* cancel_loading_=nullptr;
   bool ready_=false;

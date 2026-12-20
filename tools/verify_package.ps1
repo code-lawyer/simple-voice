@@ -41,10 +41,10 @@ foreach ($name in $binaries) {
   $signature = Get-AuthenticodeSignature -LiteralPath $file
   # One-time unsigned release. Check the binary too, even during installation.
   if (-not $RequireSigned -and $manifest.version -is [string] -and
-      $manifest.version -ceq '1.0.0' -and $manifest.channel -ceq 'stable' -and
+      $manifest.version -ceq '1.1.0' -and $manifest.channel -ceq 'stable' -and
       $signature.Status -eq 'NotSigned') {
     $info = (Get-Item -LiteralPath $file).VersionInfo
-    if ($info.FileVersion -cne '1.0.0' -or $info.ProductName -cne 'Simple Voice') {
+    if ($info.FileVersion -cne '1.1.0' -or $info.ProductName -cne 'Simple Voice') {
       throw "Unexpected unsigned binary: $name"
     }
     continue

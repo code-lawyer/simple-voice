@@ -20,7 +20,7 @@ struct InferenceClient::Process {
     if(wire)UnmapViewOfFile(wire);
     for(auto h:{mapping,request,done,child})if(h)CloseHandle(h);
   }
-  bool Launch(const fs::path& dir,InferenceKind kind,const std::string& hints) {
+  bool Launch(const fs::path& dir,InferenceKind kind,const std::string& hints,bool is_17b=false) {
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
     mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,&sa,PAGE_READWRITE,0,sizeof(InferenceWire),nullptr);
     request=CreateEventW(&sa,FALSE,FALSE,nullptr);
@@ -33,7 +33,8 @@ struct InferenceClient::Process {
     const auto parent=ExecutableDirectory();
     if(parent.empty())return false;
     const auto exe=parent+L"\\voiceime_inference.exe";
-    std::wstring command=L"\""+exe+(kind==InferenceKind::Asr?L"\" asr":L"\" polish");
+    const wchar_t* mode = kind==InferenceKind::Polish ? L"\" polish" : (is_17b ? L"\" asr17b" : L"\" asr");
+    std::wstring command=L"\""+exe+mode;
     HANDLE inherited[]={mapping,request,done};
     for(auto h:inherited)command+=L" "+std::to_wstring(reinterpret_cast<uintptr_t>(h));
     SIZE_T size=0;
@@ -64,22 +65,37 @@ struct InferenceClient::Process {
   }
 };
 
+static bool IsReadyStatus(const std::string& s) {
+  return s == "gpu" || s == "gpu-1.7b" || s == "cpu";
+}
+
 InferenceClient::InferenceClient(InferenceKind kind):kind_(kind){}
 InferenceClient::~InferenceClient()=default;
 void InferenceClient::Start(const fs::path& models,const std::string& hints) noexcept {
   try {
     models_=models;hints_=hints;
     Launch();
-  } catch(...) {process_.reset();}
+  } catch(...) {
+    std::lock_guard<std::mutex> lock(cancel_mu_);
+    process_.reset();
+  }
 }
 void InferenceClient::Retire(const std::string& reason) {
-  process_.reset();
+  {
+    std::lock_guard<std::mutex> lock(cancel_mu_);
+    process_.reset();
+  }
+  const bool fallback_from_17b = kind_ == InferenceKind::Asr && active_17b_ && prefer_17b_;
+  if (fallback_from_17b) {
+    prefer_17b_ = false;
+    active_17b_ = false;
+  }
   status_=reason;
   // Retry only at an utterance boundary. Repeated failures are spaced out,
   // including when idle release is disabled.
   constexpr unsigned backoff[]={1000,10000,60000,300000};
-  retry_at_=GetTickCount64()+backoff[failures_];
-  if(failures_+1<std::size(backoff))++failures_;
+  retry_at_=GetTickCount64()+(fallback_from_17b ? 0 : backoff[failures_]);
+  if(!fallback_from_17b && failures_+1<std::size(backoff))++failures_;
 }
 bool InferenceClient::BeginUtterance() {
   if(!process_ && retry_at_ && GetTickCount64()>=retry_at_)Launch();
@@ -87,17 +103,44 @@ bool InferenceClient::BeginUtterance() {
 }
 void InferenceClient::Launch() noexcept {
   try {
-    const auto folder=kind_==InferenceKind::Asr?asr_folder:polish_folder;
-    auto dir=models_/folder;
     const auto exe=ExecutableDirectory();
-    if(!fs::is_directory(dir) && !exe.empty())dir=fs::path(exe)/L"models"/folder;
     const auto shared=VoiceUserDataDirectory();
-    if(!fs::is_directory(dir) && !shared.empty())dir=fs::path(shared)/L"models"/folder;
-    if(!fs::is_directory(dir)) {Retire("unavailable");return;}
+    std::vector<fs::path> roots;
+    if (!models_.empty()) roots.push_back(models_);
+    if (!exe.empty()) roots.push_back(fs::path(exe) / L"models");
+    if (!shared.empty()) roots.push_back(fs::path(shared) / L"models");
+    fs::path dir;
+    bool is_17b = false;
+    for (const auto& r : roots) {
+      if (kind_ == InferenceKind::Asr) {
+        if (prefer_17b_ && fs::is_directory(r / asr_17b_folder)) {
+          dir = r / asr_17b_folder;
+          is_17b = true;
+          break;
+        }
+        if (fs::is_directory(r / asr_folder)) {
+          dir = r / asr_folder;
+          break;
+        }
+      } else if (fs::is_directory(r / polish_folder)) {
+        dir = r / polish_folder;
+        break;
+      }
+    }
+    if(dir.empty()) {Retire("unavailable");return;}
     auto instance=std::make_unique<Process>();
-    if(!instance->Launch(fs::absolute(dir),kind_,hints_)) {Retire("launch-failed");return;}
-    process_=std::move(instance);status_="warming";
+    if(!instance->Launch(fs::absolute(dir),kind_,hints_,is_17b)) {Retire("launch-failed");return;}
+    {
+      std::lock_guard<std::mutex> lock(cancel_mu_);
+      process_=std::move(instance);
+    }
+    active_17b_=is_17b;
+    status_="warming";
   } catch(...) {Retire("launch-failed");}
+}
+void InferenceClient::CancelInFlight() noexcept {
+  std::lock_guard<std::mutex> lock(cancel_mu_);
+  if (process_ && process_->wire) InterlockedExchange(&process_->wire->cancelled, 1);
 }
 bool InferenceClient::Draining() const {return process_ && process_->discard_reply;}
 bool InferenceClient::Ready() {
@@ -111,14 +154,14 @@ bool InferenceClient::Ready() {
     if(wait!=WAIT_OBJECT_0) {Retire(wait==WAIT_TIMEOUT?"timeout":"crashed");return false;}
     process_->discard_reply=false;
     process_->last_activity=GetTickCount64();
-    status_="gpu";failures_=0;
+    status_=active_17b_?"gpu-1.7b":"gpu";failures_=0;
     return process_->ready=true;
   }
   const ULONGLONG ready_limit = (status_ == "priming") ? 5000 : 90000;
   if(wait==WAIT_TIMEOUT && GetTickCount64()-process_->started<ready_limit)return false;
   if(wait==WAIT_OBJECT_0) {
     status_=process_->Result();
-    if(status_=="gpu" || status_=="cpu") {
+    if(IsReadyStatus(status_)) {
       process_->last_activity=GetTickCount64();
       return process_->ready=true;
     }
@@ -140,7 +183,8 @@ void InferenceClient::PrimeAfterIdle() {
   status_="priming";
   if(!SetEvent(p.request))Retire("crashed");
 }
-std::string InferenceClient::Request(const void* data,size_t bytes,unsigned timeout_ms) {
+std::string InferenceClient::Request(const void* data,size_t bytes,unsigned timeout_ms,bool* succeeded) {
+  if(succeeded)*succeeded=false;
   if(!bytes || bytes>sizeof(InferenceWire::payload))return {};
   if(process_ && !process_->ready && status_=="priming") {
     // Allow a brief in-flight GPU wake ping to finish instead of immediately
@@ -148,7 +192,7 @@ std::string InferenceClient::Request(const void* data,size_t bytes,unsigned time
     const auto wait_prime=process_->Wait(std::min<unsigned>(timeout_ms,250));
     if(wait_prime==WAIT_OBJECT_0) {
       status_=process_->Result();
-      if(status_=="gpu" || status_=="cpu") {
+      if(IsReadyStatus(status_)) {
         process_->last_activity=GetTickCount64();
         process_->ready=true;
       } else Retire(status_);
@@ -162,7 +206,7 @@ std::string InferenceClient::Request(const void* data,size_t bytes,unsigned time
   std::memcpy(p.wire->payload,data,bytes);
   p.wire->bytes=static_cast<std::uint32_t>(bytes);
   const auto wait=SetEvent(p.request)?p.Wait(timeout_ms):WAIT_FAILED;
-  if(wait==WAIT_TIMEOUT && kind_==InferenceKind::Polish && status_=="gpu") {
+  if(wait==WAIT_TIMEOUT && kind_==InferenceKind::Polish && (status_=="gpu" || status_=="gpu-1.7b")) {
     // Stop at the next token boundary without reloading the entire 4B model.
     InterlockedExchange(&p.wire->cancelled,1);
     p.discard_reply=true;p.ready=false;p.started=GetTickCount64();
@@ -172,22 +216,31 @@ std::string InferenceClient::Request(const void* data,size_t bytes,unsigned time
   if(wait==WAIT_OBJECT_0) {
     if(p.wire->bytes>sizeof(p.wire->payload)) {Retire("corrupt");return {};}
     failures_=0;
-    p.last_activity=GetTickCount64();return p.Result();
+    p.last_activity=GetTickCount64();
+    const bool aborted = InterlockedCompareExchange(&p.wire->cancelled, 0, 0) != 0;
+    if(succeeded)*succeeded=!aborted;
+    return aborted ? std::string{} : p.Result();
   }
   Retire(wait==WAIT_TIMEOUT?"timeout":"crashed");
   return {};
 }
-std::string InferenceClient::Decode(const std::vector<float>& wave) {
-  auto text=Request(wave.data(),wave.size()*sizeof(float),wave.size()<=80000?1500:3500);
+std::string InferenceClient::Decode(const std::vector<float>& wave,bool* succeeded) {
+  bool ok=false;
+  const unsigned timeout = wave.size()<=80000 ? (active_17b_ ? 2500u : 1500u) : (active_17b_ ? 5000u : 3500u);
+  auto text=Request(wave.data(),wave.size()*sizeof(float),timeout,&ok);
+  if(succeeded)*succeeded=ok;
+  if(!ok)return {};
   return CanCorrect(text)?text:std::string{};
 }
-std::string InferenceClient::Correct(const std::string& source,std::string& status,std::string* test_candidate) {
+std::string InferenceClient::Correct(const std::string& source,std::string& status,std::string* test_candidate,
+                                     unsigned min_deadline_ms) {
   status="ineligible";
   if(!CanCorrect(source))return source;
   if(!Ready()) {status=status_;return source;}
   // Longer phrases, especially those containing spoken numbers, may
   // require many decode tokens. All parts share one deadline.
-  const auto deadline=GetTickCount64()+(CodePointCount(source)<=30?500:1500);
+  const unsigned base_budget = CodePointCount(source)<=30 ? 500u : 1500u;
+  const auto deadline=GetTickCount64()+std::max(base_budget, min_deadline_ms);
   std::string output;
   bool rejected=false;
   for(size_t pos=0;pos<source.size();) {
@@ -204,8 +257,13 @@ std::string InferenceClient::Correct(const std::string& source,std::string& stat
     const auto part=source.substr(pos,size);
     const auto now=GetTickCount64();
     if(now>=deadline) {status="timeout";return source;}
-    auto candidate=Request(part.data(),part.size(),static_cast<unsigned>(deadline-now));
+    bool part_ok=false;
+    auto candidate=Request(part.data(),part.size(),static_cast<unsigned>(deadline-now),&part_ok);
     if(test_candidate)*test_candidate+=candidate;
+    if(!part_ok) {
+      status=IsReadyStatus(status_) ? "cancelled" : status_;
+      return source;
+    }
     if(candidate.empty()) {status=process_ && !Draining()?"invalid":status_;return source;}
     if(SafeCorrection(part,candidate,hints_))output+=candidate;
     else {rejected=true;output+=part;}

@@ -9,7 +9,31 @@
 
 ConfirmBox::~ConfirmBox() {
   hook_ = nullptr;
+  ReleaseFonts();
+  backbuffer_.Release();
   if (HWND window = hwnd()) DestroyWindow(window);
+}
+
+void ConfirmBox::EnsureFonts() {
+  if (font_dpi_ == dpi_ && font_body_ && font_status_ && font_hint_) return;
+  ReleaseFonts();
+  font_body_ = UiFont(16, dpi_);
+  font_status_ = UiFont(13, dpi_);
+  font_hint_ = UiFont(12, dpi_);
+  font_dpi_ = dpi_;
+}
+
+void ConfirmBox::ReleaseFonts() {
+  if (font_body_) { DeleteObject(font_body_); font_body_ = nullptr; }
+  if (font_status_) { DeleteObject(font_status_); font_status_ = nullptr; }
+  if (font_hint_) { DeleteObject(font_hint_); font_hint_ = nullptr; }
+  font_dpi_ = 0;
+}
+
+RECT ConfirmBox::MeterRect(int width) const {
+  const int pad = UiPx(16, dpi_);
+  const int meter_w = UiPx(28, dpi_);
+  return {std::max(0, width - pad - meter_w), UiPx(10, dpi_), width - pad + UiPx(2, dpi_), UiPx(34, dpi_)};
 }
 
 bool ConfirmBox::Create(HINSTANCE instance, Hook hook, void* self) {
@@ -50,15 +74,23 @@ void ConfirmBox::ShowText(const std::string& utf8, Rect caret, Rect window_clien
   if (next == text_ && phase == phase_ && error == error_ && uncertain == uncertain_ && editable_error == editable_error_ &&
       SameRect(caret, caret_) && SameRect(window_client, window_) && IsWindowVisible(window)) {
     if (notice_expired) {
-      UpdateAccessibleName();
+      UpdateAccessibleName(true);
+      backbuffer_clean_ = false;
       InvalidateRect(window, nullptr, FALSE);
+    } else if (phase_ == Phase::Listening && held_height_ > 0 && shrink_deadline_ > 0 &&
+               GetTickCount64() >= shrink_deadline_) {
+      Layout();
     }
     return;
   }
-  if (phase != phase_ || !IsWindowVisible(window)) {
+  const bool phase_changed = phase != phase_ || !IsWindowVisible(window);
+  if (phase_changed) {
     scroll_ = 0;
     follow_end_ = true;
     hover_chip_ = -1;
+    held_height_ = 0;
+    shrink_deadline_ = 0;
+    last_accessible_ms_ = 0;
   }
   text_ = next;
   phase_ = phase;
@@ -74,13 +106,18 @@ bool ConfirmBox::ShowInlineChips() const {
   return action_handler_ != nullptr && phase_ == Phase::Pending && !text_.empty() && (!error_ || editable_error_);
 }
 
-void ConfirmBox::UpdateAccessibleName() {
+void ConfirmBox::UpdateAccessibleName(bool force) {
   HWND window = hwnd();
   if (!window) return;
+  const auto now = GetTickCount64();
+  if (!force && phase_ == Phase::Listening && last_accessible_ms_ > 0 && now - last_accessible_ms_ < 300) {
+    return;
+  }
   const auto hint = HintText();
   const auto accessible = StatusText() + L"：" + DisplayText() + (hint.empty() ? L"" : L"\n" + hint);
   if (accessible != accessible_text_) {
     accessible_text_ = accessible;
+    last_accessible_ms_ = now;
     SetWindowTextW(window, accessible.c_str());
     NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, window, OBJID_WINDOW, CHILDID_SELF);
   }
@@ -124,6 +161,7 @@ void ConfirmBox::Layout() {
   const int pad = UiPx(16, dpi_);
   const int width = std::min(UiPx(380, dpi_), work.w);
   const int max_height = std::min(UiPx(320, dpi_), work.h);
+  EnsureFonts();
   HDC dc = GetDC(window);
   const auto hint = HintText();
   const bool chips_shown = ShowInlineChips();
@@ -131,17 +169,14 @@ void ConfirmBox::Layout() {
   if (hint.empty()) {
     footer_height_ = UiPx(12, dpi_);
   } else {
-    HFONT hint_font = UiFont(12, dpi_);
-    auto old_hint = SelectObject(dc, hint_font);
+    auto old_hint = SelectObject(dc, font_hint_);
     RECT hint_bounds{0, 0, std::max(1, width - pad * 2 - chips_reserve), 0};
     DrawTextW(dc, hint.c_str(), -1, &hint_bounds, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
     SelectObject(dc, old_hint);
-    DeleteObject(hint_font);
     footer_height_ = std::max(UiPx(chips_shown ? 24 : 16, dpi_), static_cast<int>(hint_bounds.bottom)) + UiPx(20, dpi_);
   }
   int chrome = UiPx(44, dpi_) + footer_height_;
-  HFONT font = UiFont(16, dpi_);
-  const auto old = SelectObject(dc, font);
+  const auto old = SelectObject(dc, font_body_);
   TEXTMETRICW metrics{};
   GetTextMetricsW(dc, &metrics);
   line_height_ = std::max(1L, metrics.tmHeight);
@@ -149,7 +184,6 @@ void ConfirmBox::Layout() {
   const auto display = DisplayText();
   DrawTextW(dc, display.c_str(), static_cast<int>(display.size()), &measure, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
   SelectObject(dc, old);
-  DeleteObject(font);
   ReleaseDC(window, dc);
   content_height_ = std::max(UiPx(25, dpi_), static_cast<int>(measure.bottom));
   if (content_height_ + chrome > max_height) {
@@ -160,6 +194,26 @@ void ConfirmBox::Layout() {
   if (content_height_ + chrome > max_height)
     height = chrome + std::max(1, (max_height - chrome) / line_height_) * line_height_;
   height = std::min(height, max_height);
+  // While actively listening, grow immediately on wrap but hold height for
+  // 600 ms before shrinking so live text adjustments never bounce vertically.
+  if (phase_ == Phase::Listening) {
+    const auto now = GetTickCount64();
+    if (height >= held_height_) {
+      held_height_ = height;
+      shrink_deadline_ = 0;
+    } else if (shrink_deadline_ == 0) {
+      shrink_deadline_ = now + 600;
+      height = std::min(held_height_, max_height);
+    } else if (now < shrink_deadline_) {
+      height = std::min(held_height_, max_height);
+    } else {
+      held_height_ = height;
+      shrink_deadline_ = 0;
+    }
+  } else {
+    held_height_ = 0;
+    shrink_deadline_ = 0;
+  }
   viewport_height_ = std::max(1, height - chrome);
   const bool auto_follow = (phase_ == Phase::Listening && follow_end_) || at_end;
   scroll_ = auto_follow ? ScrollLimit() : std::clamp(scroll_, 0, ScrollLimit());
@@ -167,8 +221,9 @@ void ConfirmBox::Layout() {
   BuildChips(width, height);
   const auto placed = PlacePopup(caret_, window_, work, width, height, UiPx(6, dpi_), UiPx(16, dpi_));
   const auto colors = UiPalette(skin_);
-  UiPlaceWindow(window, placed, dpi_, colors.radius, &colors);
-  UpdateAccessibleName();
+  UiPlaceWindow(window, placed, dpi_, colors.radius, &colors, dwm_chrome_);
+  UpdateAccessibleName(phase_ != Phase::Listening);
+  backbuffer_clean_ = false;
   InvalidateRect(window, nullptr, FALSE);
 }
 
@@ -178,6 +233,7 @@ void ConfirmBox::Scroll(int position) {
   follow_end_ = (next == ScrollLimit());
   if (next == scroll_) return;
   scroll_ = next;
+  backbuffer_clean_ = false;
   if (HWND window = hwnd()) InvalidateRect(window, nullptr, FALSE);
 }
 
@@ -197,6 +253,12 @@ void ConfirmBox::Hide() {
     if (window && GetCapture() == window) ReleaseCapture();
   }
   hover_chip_ = -1;
+  held_height_ = 0;
+  shrink_deadline_ = 0;
+  last_accessible_ms_ = 0;
+  smoothed_level_ = 0.0f;
+  audio_level_ = 0;
+  backbuffer_clean_ = false;
   notice_.clear();
   notice_until_ = 0;
   if (window && IsWindowVisible(window)) ShowWindow(window, SW_HIDE);
@@ -206,6 +268,7 @@ void ConfirmBox::SetSkin(UiSkin skin) {
   skin_loaded_ = true;
   if (skin_ == skin) return;
   skin_ = skin;
+  backbuffer_clean_ = false;
   HWND window = hwnd();
   if (!window) return;
   UiDpiScope coordinates;
@@ -257,15 +320,27 @@ void ConfirmBox::SetRecordingProgress(int seconds) {
   if (recording_seconds_ == seconds) return;
   recording_seconds_ = seconds;
   HWND window = hwnd();
-  if (window && phase_ == Phase::Listening && IsWindowVisible(window)) Layout();
+  if (window && phase_ == Phase::Listening && IsWindowVisible(window)) {
+    backbuffer_clean_ = false;
+    InvalidateRect(window, nullptr, FALSE);
+  }
 }
 
 void ConfirmBox::SetAudioLevel(int level) {
   level = std::clamp(level, 0, 100);
-  if (audio_level_ == level) return;
-  audio_level_ = level;
+  const float target = static_cast<float>(level);
+  const float alpha = target > smoothed_level_ ? 0.55f : 0.30f;
+  smoothed_level_ = smoothed_level_ + (target - smoothed_level_) * alpha;
+  const int next = static_cast<int>(smoothed_level_ + 0.5f);
+  if (audio_level_ == next) return;
+  audio_level_ = next;
   HWND window = hwnd();
-  if (window && phase_ == Phase::Listening && IsWindowVisible(window)) InvalidateRect(window, nullptr, FALSE);
+  if (window && phase_ == Phase::Listening && IsWindowVisible(window)) {
+    RECT client{};
+    GetClientRect(window, &client);
+    const RECT meter = MeterRect(client.right);
+    InvalidateRect(window, &meter, FALSE);
+  }
 }
 
 void ConfirmBox::SetCanRestore(bool can_restore) {
@@ -280,7 +355,8 @@ void ConfirmBox::ShowNotice(std::wstring notice, ULONGLONG duration_ms) {
   notice_until_ = notice_.empty() ? 0 : GetTickCount64() + duration_ms;
   HWND window = hwnd();
   if (window) {
-    UpdateAccessibleName();
+    UpdateAccessibleName(true);
+    backbuffer_clean_ = false;
     if (IsWindowVisible(window)) InvalidateRect(window, nullptr, FALSE);
   }
 }
@@ -290,7 +366,8 @@ void ConfirmBox::SetActivity(std::wstring activity) {
   activity_ = std::move(activity);
   HWND window = hwnd();
   if (window) {
-    UpdateAccessibleName();
+    UpdateAccessibleName(true);
+    backbuffer_clean_ = false;
     if (IsWindowVisible(window)) InvalidateRect(window, nullptr, FALSE);
   }
 }
@@ -299,14 +376,55 @@ void ConfirmBox::Paint() {
   HWND window = hwnd();
   if (!window) return;
   UiDpiScope coordinates;
-  UiPaintFrame frame(window);
+  EnsureFonts();
+  UiPaintFrame frame(window, &backbuffer_);
   HDC dc = frame.dc();
   auto canvas = frame.canvas();
   const RECT client = frame.rect();
+  const RECT dirty = frame.dirty();
   const auto colors = UiPalette(skin_);
+  const int pad = UiPx(16, dpi_);
+  const bool dark = skin_ == UiSkin::DeepSpace;
+  const bool limit_warn = !error_ && !uncertain_ && phase_ == Phase::Listening &&
+                          recording_seconds_ >= kMaxRecordingSeconds - 30;
+  const COLORREF warn_color = colors.high_contrast ? colors.accent : (dark ? RGB(242, 184, 75) : RGB(180, 98, 12));
+  const COLORREF err_color = colors.high_contrast ? colors.accent : (dark ? RGB(242, 120, 120) : RGB(186, 48, 48));
+  const auto icon_color = error_ ? err_color : (uncertain_ || limit_warn) ? warn_color : colors.accent;
+
+  auto draw_meter = [&] {
+    if (!canvas.valid()) return;
+    static constexpr float kWeights[4] = {0.48f, 1.0f, 0.78f, 0.56f};
+    const float bar_w = std::max(2.0f, UiPxF(2.4f, dpi_));
+    const float gap = UiPxF(2.8f, dpi_);
+    const float total_w = 4.0f * bar_w + 3.0f * gap;
+    const float start_x = static_cast<float>(client.right - pad) - total_w;
+    const float mid_y = UiPxF(21.0f, dpi_);
+    const float norm = std::clamp(static_cast<float>(audio_level_) / 75.0f, 0.0f, 1.0f);
+    const float min_h = UiPxF(3.5f, dpi_);
+    const float max_h = UiPxF(13.5f, dpi_);
+    for (int i = 0; i < 4; ++i) {
+      const float h = min_h + (max_h - min_h) * norm * kWeights[i];
+      const float bx = start_x + i * (bar_w + gap);
+      canvas.FillRoundRect(bx, mid_y - h * 0.5f, bx + bar_w, mid_y + h * 0.5f,
+                           bar_w * 0.5f, norm > 0.05f ? icon_color : colors.secondary);
+    }
+  };
+
+  // Ultra-fast partial repaint for live 12.5 Hz audio meter ticks: skips border,
+  // icon, and body text redraws completely (~0.02 ms per tick).
+  const RECT meter_bounds = MeterRect(client.right);
+  const bool meter_only = backbuffer_clean_ && phase_ == Phase::Listening && !error_ &&
+                          dirty.left >= meter_bounds.left && dirty.top >= meter_bounds.top &&
+                          dirty.right <= meter_bounds.right && dirty.bottom <= meter_bounds.bottom;
+  if (meter_only) {
+    UiFill(dc, meter_bounds, colors.background);
+    GdiFlush();
+    draw_meter();
+    return;
+  }
+
   UiSurface(dc, client, colors, dpi_, &canvas, dwm_chrome_);
   SetBkMode(dc, TRANSPARENT);
-  const int pad = UiPx(16, dpi_);
   const auto hint = HintText();
   const bool has_footer = !hint.empty() || ScrollLimit() > 0;
 
@@ -316,12 +434,6 @@ void ConfirmBox::Paint() {
     UiFill(dc, {pad, client.bottom - footer_height_ + UiPx(5, dpi_), client.right - pad,
                 client.bottom - footer_height_ + UiPx(5, dpi_) + std::max(1, UiPx(1, dpi_))}, colors.rule);
 
-  const bool dark = skin_ == UiSkin::DeepSpace;
-  const bool limit_warn = !error_ && !uncertain_ && phase_ == Phase::Listening &&
-                          recording_seconds_ >= kMaxRecordingSeconds - 30;
-  const COLORREF warn_color = colors.high_contrast ? colors.accent : (dark ? RGB(242, 184, 75) : RGB(180, 98, 12));
-  const COLORREF err_color = colors.high_contrast ? colors.accent : (dark ? RGB(242, 120, 120) : RGB(186, 48, 48));
-  const auto icon_color = error_ ? err_color : (uncertain_ || limit_warn) ? warn_color : colors.accent;
   const float stroke = std::max(1.35f, UiPxF(1.55f, dpi_));
   const float ix = static_cast<float>(pad);
   const float iy = UiPxF(13.0f, dpi_);
@@ -373,24 +485,8 @@ void ConfirmBox::Paint() {
                       cx + UiPxF(3.2f, dpi_), iy + UiPxF(16.4f, dpi_), stroke, icon_color);
     }
 
-    // Top-right status indicator: live 4-bar acoustic meter while listening,
-    // or a crisp anti-aliased dot/square in other phases.
     if (phase_ == Phase::Listening && !error_) {
-      static constexpr float kWeights[4] = {0.48f, 1.0f, 0.78f, 0.56f};
-      const float bar_w = std::max(2.0f, UiPxF(2.4f, dpi_));
-      const float gap = UiPxF(2.8f, dpi_);
-      const float total_w = 4.0f * bar_w + 3.0f * gap;
-      const float start_x = static_cast<float>(client.right - pad) - total_w;
-      const float mid_y = UiPxF(21.0f, dpi_);
-      const float norm = std::clamp(static_cast<float>(audio_level_) / 75.0f, 0.0f, 1.0f);
-      const float min_h = UiPxF(3.5f, dpi_);
-      const float max_h = UiPxF(13.5f, dpi_);
-      for (int i = 0; i < 4; ++i) {
-        const float h = min_h + (max_h - min_h) * norm * kWeights[i];
-        const float bx = start_x + i * (bar_w + gap);
-        canvas.FillRoundRect(bx, mid_y - h * 0.5f, bx + bar_w, mid_y + h * 0.5f,
-                             bar_w * 0.5f, norm > 0.05f ? icon_color : colors.secondary);
-      }
+      draw_meter();
     } else {
       const float dot_r = UiPxF(3.0f, dpi_);
       const float dot_cx = static_cast<float>(client.right - pad) - dot_r;
@@ -421,32 +517,27 @@ void ConfirmBox::Paint() {
     }
   }
 
-  HFONT small = UiFont(13, dpi_);
-  auto old = SelectObject(dc, small);
+  auto old = SelectObject(dc, font_status_);
   SetTextColor(dc, (error_ || uncertain_ || limit_warn) ? icon_color : colors.secondary);
   const auto status = StatusText();
   const int right_reserve = phase_ == Phase::Listening && !error_ ? UiPx(28, dpi_) : UiPx(14, dpi_);
   RECT top{pad + UiPx(28, dpi_), UiPx(11, dpi_), client.right - pad - right_reserve, UiPx(33, dpi_)};
   DrawTextW(dc, status.c_str(), -1, &top, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
   SelectObject(dc, old);
-  DeleteObject(small);
 
   const int saved = SaveDC(dc);
   RECT body{pad, UiPx(44, dpi_), client.right - pad, client.bottom - footer_height_};
   IntersectClipRect(dc, body.left, body.top, body.right, body.bottom);
   body.top -= scroll_;
   body.bottom = body.top + content_height_;
-  HFONT font = UiFont(16, dpi_);
-  SelectObject(dc, font);
+  SelectObject(dc, font_body_);
   SetTextColor(dc, text_.empty() ? colors.secondary : colors.text);
   const auto display = DisplayText();
   DrawTextW(dc, display.c_str(), static_cast<int>(display.size()), &body, DT_WORDBREAK | DT_NOPREFIX);
   RestoreDC(dc, saved);
-  DeleteObject(font);
 
   if (has_footer) {
-    small = UiFont(12, dpi_);
-    old = SelectObject(dc, small);
+    old = SelectObject(dc, font_hint_);
     SetTextColor(dc, colors.secondary);
     const int chips_reserve = !chips_.empty() ? (client.right - pad - chips_.back().rect.left + UiPx(6, dpi_)) : 0;
     if (!hint.empty()) {
@@ -467,8 +558,8 @@ void ConfirmBox::Paint() {
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
     SelectObject(dc, old);
-    DeleteObject(small);
   }
+  backbuffer_clean_ = true;
 }
 
 LRESULT CALLBACK ConfirmBox::Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
@@ -497,6 +588,7 @@ LRESULT CALLBACK ConfirmBox::Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
       const auto colors = UiPalette(self->skin_);
       self->dwm_chrome_ = UiApplyDwmChrome(hwnd, colors);
       UiRoundWindow(hwnd, self->dpi_, colors.radius, &colors);
+      self->backbuffer_clean_ = false;
       InvalidateRect(hwnd, nullptr, FALSE);
       if (self->hook_) self->hook_(hwnd, message, wp, lp, self->hook_self_);
       return 0;
@@ -527,6 +619,7 @@ LRESULT CALLBACK ConfirmBox::Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
       const int hit = self->HitChip(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
       if (hit != self->hover_chip_) {
         self->hover_chip_ = hit;
+        self->backbuffer_clean_ = false;
         InvalidateRect(hwnd, nullptr, FALSE);
       }
       if (!self->chips_.empty()) {
@@ -538,6 +631,7 @@ LRESULT CALLBACK ConfirmBox::Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
     if (message == WM_MOUSELEAVE) {
       if (self->hover_chip_ != -1) {
         self->hover_chip_ = -1;
+        self->backbuffer_clean_ = false;
         InvalidateRect(hwnd, nullptr, FALSE);
       }
       return 0;

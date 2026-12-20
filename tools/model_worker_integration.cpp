@@ -29,6 +29,11 @@ void RealPrivatePipesRoundTrip() {
   CHECK(r && r->Diagnostics()=="gpu accepted");
   if(r) {
     r->Reset();CHECK(r->Diagnostics().empty());
+    CHECK(r->FinalizeSpeech()=="我们先看方案。" && r->Original()=="嗯，我们先看方案。");
+    bool changed=true;
+    CHECK(r->PolishLast(&changed)=="测试最终文本" && !changed);
+    r->CancelPolish();
+    r->Reset();CHECK(r->Diagnostics().empty());
     CHECK(r->Finalize(false)=="嗯，我们先看方案。");
     CHECK(r->TakeWarning()==kIncompleteCaptureWarning);
   }

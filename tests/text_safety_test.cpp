@@ -172,6 +172,18 @@ void AudioReadinessAndChunkingProtectBoundaries() {
     CHECK(!noisy.Scan(audio, 0));
     CHECK(noisy.PreviewEnd() == audio.size());   // Adaptive VAD triggers pause pre-computation!
     CHECK(noisy.QuietRemainder(audio));
+    CHECK(noisy.QuietSlice(audio, audio.size() - SpeechPause::tail));
+  }
+  // Longer 1.2 s pause cut (used for Qwen3-ASR 1.7B) avoids mid-sentence period splits on 0.7 s pauses.
+  {
+    SpeechPause qwen_pause(SpeechPause::rate * 6 / 5);
+    std::vector<std::int16_t> audio(7 * SpeechPause::rate, 1600);
+    audio.insert(audio.end(), SpeechPause::rate * 7 / 10, 0); // 700 ms thinking pause
+    audio.insert(audio.end(), SpeechPause::frame, 1400);
+    CHECK(!qwen_pause.Scan(audio, 0) && !qwen_pause.PendingCut());
+    audio.insert(audio.end(), SpeechPause::rate * 6 / 5, 0); // 1.2 s true sentence boundary
+    audio.insert(audio.end(), SpeechPause::frame, 1400);
+    CHECK(!qwen_pause.Scan(audio, 0) && qwen_pause.PendingCut() > 0);
   }
   preferences.microphone=L"device\nlearning=1"; CHECK(!SaveInputPreferences(file,preferences));
   CHECK(!LoadInputPreferences(file).learning);

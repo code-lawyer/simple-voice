@@ -8,7 +8,7 @@
 
 namespace model_worker {
 constexpr std::uint32_t kMagic=0x31564d53, kLimit=2*1024*1024;
-enum Operation : std::uint32_t { Init=1, Audio=2, Reset=3, Finalize=4, InitDraft=5, Error=0xffffffffu };
+enum Operation : std::uint32_t { Init=1, Audio=2, Reset=3, Finalize=4, InitDraft=5, FinalizeSpeech=6, Polish=7, Error=0xffffffffu };
 struct Header { std::uint32_t magic=kMagic, operation=0, size=0; };
 inline bool Write(HANDLE pipe,const void* bytes,size_t size,HANDLE readable=nullptr) {
   const auto* p=static_cast<const char*>(bytes);

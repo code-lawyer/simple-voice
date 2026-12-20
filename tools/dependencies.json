@@ -51,6 +51,56 @@
       }
     },
     {
+      "id": "asr_17b",
+      "folder": "asr-v060-1.7b-q5",
+      "runtime": {
+        "name": "transcribe-v0.6.0-win-vulkan-x64.tar.gz",
+        "url": "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz",
+        "sha": "d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f",
+        "size": 18044508,
+        "folder": "transcribe-native-windows-x86_64-cpu-vulkan"
+      },
+      "weights": [
+        {
+          "name": "Qwen3-ASR-1.7B-Q5_K_M.gguf",
+          "url": "https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.transcribe-qwen3-asr-1.7b/Qwen3-ASR-1.7B-Q5_K_M.gguf",
+          "sha": "034c557fe92ff8fcd9a9c041cbdaad347be0a86a58d3a348f63cf3f0180879d0",
+          "size": 1517290464
+        },
+        {
+          "name": "LICENSE-Qwen3-ASR.txt",
+          "url": "https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.transcribe-qwen3-asr-1.7b/LICENSE-Qwen3-ASR.txt",
+          "sha": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358
+        },
+        {
+          "name": "NOTICE-Qwen3-ASR.txt",
+          "url": "https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.transcribe-qwen3-asr-1.7b/NOTICE-Qwen3-ASR.txt",
+          "sha": "0d167723bb72621e2d203810459ac8c1f382cfe252a46ff18b42bb5cd4a3a74c",
+          "size": 392
+        }
+      ],
+      "files": {
+        "ggml-base.dll": "1b654f23ed4e0a931966564eae842cbc592baa99ff186abf3c1f79faa472ba9c",
+        "ggml-cpu-alderlake.dll": "7f403f19221aec401ac729d56b92a2e81ed349dc5cd85e155dd07b1fe5f7f269",
+        "ggml-cpu-cannonlake.dll": "9213efa90456d00d7b638a19809ced43f1a0b3e2de76170a7483336e925e18d5",
+        "ggml-cpu-cascadelake.dll": "fe92aafc4d3070afcb7e3880fafa746e8e2bbd309daddf27ae35e379b3feefc1",
+        "ggml-cpu-haswell.dll": "45b56ae5547a86bb27ac4298fae6cb1a9444be6975fe99198192636b0ecd201e",
+        "ggml-cpu-icelake.dll": "1c085e030e136b525521b595f98219a2704f9e93526b67de673016e2d40ae3ba",
+        "ggml-cpu-sandybridge.dll": "5e9f9f9245db70a63aaf5fdfa7459ea66d46f7bb23083b871484e2fcdbe15858",
+        "ggml-cpu-skylakex.dll": "f3742dd33d3546df7d54bf19202190dbf38d8269646bc0e840d7b655f5781cf8",
+        "ggml-cpu-sse42.dll": "db4ff45b3fd9fa8b8f371760cdb98aed53a3141c77e7b53b1938239979061a81",
+        "ggml-cpu-x64.dll": "c636957d6b10291e8af897e33328534d5ae39fef4abbf5629da22143aa8de3eb",
+        "ggml-vulkan.dll": "fa8b8b13655cca70476c1792ad749aee3e2a60d2b376dea1c9979b2beeeefca2",
+        "ggml.dll": "c2e0953c4ec01f71a0dfb991382d8c2d240a63ade24ec390d36dfb3319fe495a",
+        "licenses/LICENSE": "acef7d1711847656cdeb0007784dbe19bd7fd069767b0b38bd62714c6a8f3159",
+        "licenses/ggml/LICENSE": "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285",
+        "licenses/src/third_party/miniz/LICENSE": "0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3",
+        "licenses/src/third_party/silero_vad/LICENSE": "9cb98d261a9f2dfd347ee43b314343c68fe063ecc7f31514e24b248b1be727c6",
+        "transcribe.dll": "5b6e946a852b995b1e2454c105bc418a5af30628e203d83e57ab4e6a55b852e7"
+      }
+    },
+    {
       "id": "polish",
       "folder": "polish-v22-b13171-q4",
       "runtime": {

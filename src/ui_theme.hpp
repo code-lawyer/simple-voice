@@ -205,26 +205,48 @@ class UiCanvas {
     const int iy0 = std::max(0, static_cast<int>(std::floor(y0 - 1.0f)));
     const int ix1 = std::min(width_ - 1, static_cast<int>(std::ceil(x1 + 1.0f)));
     const int iy1 = std::min(height_ - 1, static_cast<int>(std::ceil(y1 + 1.0f)));
+    const float inset = (stroked ? stroke_w : 0.0f) + 1.5f;
+    const int safe_x0 = static_cast<int>(std::ceil(x0 + std::max(r, inset)));
+    const int safe_x1 = static_cast<int>(std::floor(x1 - std::max(r, inset)));
+    const int safe_y0 = static_cast<int>(std::ceil(y0 + inset));
+    const int safe_y1 = static_cast<int>(std::floor(y1 - inset));
+    const bool has_fast_span = safe_x0 < safe_x1 && safe_y0 <= safe_y1;
+    const std::uint32_t packed_fill = (static_cast<std::uint32_t>(GetRValue(fill)) << 16) |
+                                      (static_cast<std::uint32_t>(GetGValue(fill)) << 8) |
+                                      static_cast<std::uint32_t>(GetBValue(fill));
+    auto shade_pixel = [&](int x, int y, float py) {
+      const float px = x + 0.5f;
+      const float d = SdRoundBox(px, py, cx, cy, hx, hy, r);
+      const float outer_a = std::clamp(0.5f - d, 0.0f, 1.0f);
+      if (outer_a <= 0.002f) return;
+      if (!stroked) {
+        Blend(x, y, fill, outer_a);
+      } else {
+        const float inner_d = d + stroke_w;
+        const float inner_a = std::clamp(0.5f - inner_d, 0.0f, 1.0f);
+        if (inner_a >= 0.998f) {
+          bits_[y * width_ + x] = packed_fill;
+        } else {
+          if (inner_a > 0.002f) Blend(x, y, fill, inner_a);
+          const float border_a = std::clamp(outer_a - inner_a, 0.0f, 1.0f);
+          if (border_a > 0.002f) Blend(x, y, stroke, border_a);
+        }
+      }
+    };
     for (int y = iy0; y <= iy1; ++y) {
       const float py = y + 0.5f;
-      for (int x = ix0; x <= ix1; ++x) {
-        const float px = x + 0.5f;
-        const float d = SdRoundBox(px, py, cx, cy, hx, hy, r);
-        const float outer_a = std::clamp(0.5f - d, 0.0f, 1.0f);
-        if (outer_a <= 0.002f) continue;
-        if (!stroked) {
-          Blend(x, y, fill, outer_a);
-        } else {
-          const float inner_d = d + stroke_w;
-          const float inner_a = std::clamp(0.5f - inner_d, 0.0f, 1.0f);
-          if (inner_a >= 0.998f) {
-            Blend(x, y, fill, 1.0f);
-          } else {
-            if (inner_a > 0.002f) Blend(x, y, fill, inner_a);
-            const float border_a = std::clamp(outer_a - inner_a, 0.0f, 1.0f);
-            if (border_a > 0.002f) Blend(x, y, stroke, border_a);
-          }
+      if (has_fast_span && y >= safe_y0 && y <= safe_y1) {
+        const int left_end = std::min(ix1, safe_x0 - 1);
+        for (int x = ix0; x <= left_end; ++x) shade_pixel(x, y, py);
+        const int fill_start = std::max(ix0, safe_x0);
+        const int fill_end = std::min(ix1, safe_x1);
+        if (fill_start <= fill_end) {
+          std::fill_n(bits_ + y * width_ + fill_start, fill_end - fill_start + 1, packed_fill);
         }
+        const int right_start = std::max(ix0, safe_x1 + 1);
+        for (int x = right_start; x <= ix1; ++x) shade_pixel(x, y, py);
+      } else {
+        for (int x = ix0; x <= ix1; ++x) shade_pixel(x, y, py);
       }
     }
   }
@@ -241,13 +263,28 @@ class UiCanvas {
     const int iy0 = std::max(0, static_cast<int>(std::floor(y0)) - pad);
     const int ix1 = std::min(width_ - 1, static_cast<int>(std::ceil(x1)) + pad);
     const int iy1 = std::min(height_ - 1, static_cast<int>(std::ceil(y1)) + pad);
+    // Skip the hollow interior where SDF distance is far below -half_w - 0.5.
+    const float band = std::max(r, half_w) + half_w + 2.0f;
+    const int hole_x0 = static_cast<int>(std::ceil(x0 + band));
+    const int hole_x1 = static_cast<int>(std::floor(x1 - band));
+    const int hole_y0 = static_cast<int>(std::ceil(y0 + band));
+    const int hole_y1 = static_cast<int>(std::floor(y1 - band));
+    const bool has_hole = hole_x0 < hole_x1 && hole_y0 < hole_y1;
+    auto shade_edge = [&](int x, int y, float py) {
+      const float px = x + 0.5f;
+      const float d = std::fabs(SdRoundBox(px, py, cx, cy, hx, hy, r)) - half_w;
+      const float a = std::clamp(0.5f - d, 0.0f, 1.0f);
+      if (a > 0.002f) Blend(x, y, color, a);
+    };
     for (int y = iy0; y <= iy1; ++y) {
       const float py = y + 0.5f;
-      for (int x = ix0; x <= ix1; ++x) {
-        const float px = x + 0.5f;
-        const float d = std::fabs(SdRoundBox(px, py, cx, cy, hx, hy, r)) - half_w;
-        const float a = std::clamp(0.5f - d, 0.0f, 1.0f);
-        if (a > 0.002f) Blend(x, y, color, a);
+      if (has_hole && y >= hole_y0 && y <= hole_y1) {
+        const int left_end = std::min(ix1, hole_x0 - 1);
+        for (int x = ix0; x <= left_end; ++x) shade_edge(x, y, py);
+        const int right_start = std::max(ix0, hole_x1 + 1);
+        for (int x = right_start; x <= ix1; ++x) shade_edge(x, y, py);
+      } else {
+        for (int x = ix0; x <= ix1; ++x) shade_edge(x, y, py);
       }
     }
   }
@@ -423,15 +460,82 @@ inline void UiSurface(HDC dc, const RECT& rect, const UiColors& colors, UINT dpi
   SelectObject(dc,old_brush); SelectObject(dc,old_pen); DeleteObject(pen);
 }
 
+// Persistent 32-bit DIB cache reused across frames so high-frequency live
+// repaints never allocate/destroy GDI bitmaps on every audio tick.
+class UiCachedDib {
+ public:
+  ~UiCachedDib() { Release(); }
+  UiCachedDib() = default;
+  UiCachedDib(const UiCachedDib&) = delete;
+  UiCachedDib& operator=(const UiCachedDib&) = delete;
+
+  bool Ensure(HDC reference, int width, int height) {
+    const int w = std::max(1, width), h = std::max(1, height);
+    if (buffer_ && bitmap_ && bits_ && width_ == w && height_ == h) return true;
+    Release();
+    buffer_ = CreateCompatibleDC(reference);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* raw = nullptr;
+    bitmap_ = CreateDIBSection(reference, &info, DIB_RGB_COLORS, &raw, nullptr, 0);
+    if (buffer_ && bitmap_ && raw) {
+      bits_ = static_cast<std::uint32_t*>(raw);
+      old_ = SelectObject(buffer_, bitmap_);
+      width_ = w;
+      height_ = h;
+      return true;
+    }
+    Release();
+    return false;
+  }
+
+  void Release() {
+    if (old_ && buffer_) SelectObject(buffer_, old_);
+    if (bitmap_) DeleteObject(bitmap_);
+    if (buffer_) DeleteDC(buffer_);
+    buffer_ = nullptr;
+    bitmap_ = nullptr;
+    old_ = nullptr;
+    bits_ = nullptr;
+    width_ = height_ = 0;
+  }
+
+  bool valid() const { return buffer_ != nullptr && bits_ != nullptr; }
+  HDC dc() const { return buffer_; }
+  UiCanvas canvas() const { return UiCanvas(bits_, width_, height_); }
+  void Blit(HDC target, const RECT& area) const {
+    if (!buffer_) return;
+    const int x = std::max(0L, area.left);
+    const int y = std::max(0L, area.top);
+    const int w = std::min(static_cast<long>(width_), area.right) - x;
+    const int h = std::min(static_cast<long>(height_), area.bottom) - y;
+    if (w > 0 && h > 0) BitBlt(target, x, y, w, h, buffer_, x, y, SRCCOPY);
+  }
+
+ private:
+  HDC buffer_ = nullptr;
+  HBITMAP bitmap_ = nullptr;
+  HGDIOBJ old_ = nullptr;
+  std::uint32_t* bits_ = nullptr;
+  int width_ = 0, height_ = 0;
+};
+
 // One complete offscreen 32-bit DIB frame prevents background-only flashes
 // and enables smooth anti-aliased vector drawing with zero extra DLLs.
 class UiPaintFrame {
  public:
-  explicit UiPaintFrame(HWND hwnd) : hwnd_(hwnd) {
+  explicit UiPaintFrame(HWND hwnd, UiCachedDib* cache = nullptr) : hwnd_(hwnd), cache_(cache) {
     target_ = BeginPaint(hwnd_, &paint_);
     GetClientRect(hwnd_, &rect_);
     const int w = std::max(1L, rect_.right);
     const int h = std::max(1L, rect_.bottom);
+    if (cache_ && cache_->Ensure(target_, w, h)) return;
+    cache_ = nullptr;
     buffer_ = CreateCompatibleDC(target_);
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -448,7 +552,9 @@ class UiPaintFrame {
     }
   }
   ~UiPaintFrame() {
-    if (old_) {
+    if (cache_ && cache_->valid()) {
+      cache_->Blit(target_, paint_.rcPaint);
+    } else if (old_) {
       BitBlt(target_, 0, 0, rect_.right, rect_.bottom, buffer_, 0, 0, SRCCOPY);
       SelectObject(buffer_, old_);
     }
@@ -456,11 +562,15 @@ class UiPaintFrame {
     if (buffer_) DeleteDC(buffer_);
     EndPaint(hwnd_, &paint_);
   }
-  HDC dc() const { return old_ ? buffer_ : target_; }
+  HDC dc() const { return cache_ ? cache_->dc() : (old_ ? buffer_ : target_); }
   RECT rect() const { return rect_; }
-  UiCanvas canvas() const { return UiCanvas(bits_, std::max(1L, rect_.right), std::max(1L, rect_.bottom)); }
+  RECT dirty() const { return paint_.rcPaint; }
+  UiCanvas canvas() const {
+    return cache_ ? cache_->canvas() : UiCanvas(bits_, std::max(1L, rect_.right), std::max(1L, rect_.bottom));
+  }
  private:
   HWND hwnd_; PAINTSTRUCT paint_{}; RECT rect_{};
+  UiCachedDib* cache_ = nullptr;
   HDC target_ = nullptr, buffer_ = nullptr; HBITMAP bitmap_ = nullptr; HGDIOBJ old_ = nullptr;
   std::uint32_t* bits_ = nullptr;
 };
@@ -477,7 +587,8 @@ inline void UiRoundWindow(HWND hwnd, UINT dpi, int radius, const UiColors* color
   if (region && !SetWindowRgn(hwnd,region,TRUE)) DeleteObject(region);
 }
 
-inline bool UiPlaceWindow(HWND hwnd, Rect placed, UINT dpi, int radius, const UiColors* colors = nullptr) {
+inline bool UiPlaceWindow(HWND hwnd, Rect placed, UINT dpi, int radius, const UiColors* colors = nullptr,
+                          bool dwm_already_applied = false) {
   RECT current{}; GetWindowRect(hwnd,&current);
   const bool moved=current.left!=placed.x || current.top!=placed.y;
   const bool sized=current.right-current.left!=placed.w || current.bottom-current.top!=placed.h;
@@ -488,7 +599,7 @@ inline bool UiPlaceWindow(HWND hwnd, Rect placed, UINT dpi, int radius, const Ui
     if (!sized) flags|=SWP_NOSIZE;
     if (hidden) flags|=SWP_SHOWWINDOW;
     SetWindowPos(hwnd,nullptr,placed.x,placed.y,placed.w,placed.h,flags);
-    if (sized || hidden) UiRoundWindow(hwnd,dpi,radius,colors);
+    if ((sized || hidden) && !dwm_already_applied) UiRoundWindow(hwnd,dpi,radius,colors);
   }
   return sized || hidden;
 }

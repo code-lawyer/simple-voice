@@ -26,6 +26,7 @@ unsigned Capacity() {
       DXGI_ADAPTER_DESC1 info{};
       if(SUCCEEDED(adapter->GetDesc1(&info)) && !(info.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)) {
         if(info.DedicatedVideoMemory>=1500ull*1024*1024)flags|=1;
+        if(info.DedicatedVideoMemory>=2600ull*1024*1024)flags|=4;
         if(info.DedicatedVideoMemory>=4300ull*1024*1024)flags|=2;
       }
       adapter->Release();
@@ -146,8 +147,10 @@ class VerifiedFiles {
 int wmain(int argc,wchar_t** argv) {
   SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
   if(argc==2 && !wcscmp(argv[1],L"capacity")) {std::printf("%u\n",Capacity());return 0;}
-  if((argc!=5 && argc!=3) || (wcscmp(argv[1],L"asr") && wcscmp(argv[1],L"polish")))return 2;
-  const bool asr=!wcscmp(argv[1],L"asr");
+  if((argc!=5 && argc!=3) ||
+     (wcscmp(argv[1],L"asr") && wcscmp(argv[1],L"asr17b") && wcscmp(argv[1],L"polish")))return 2;
+  const bool asr17b=!wcscmp(argv[1],L"asr17b");
+  const bool asr=asr17b || !wcscmp(argv[1],L"asr");
   const auto handle=[](const wchar_t* s){return reinterpret_cast<HANDLE>(wcstoull(s,nullptr,10));};
   InferenceWire* wire=nullptr;
   if(argc==5) {
@@ -160,10 +163,12 @@ int wmain(int argc,wchar_t** argv) {
        !AddDllDirectory(root.c_str()))return 3;
     SetEnvironmentVariableW(L"GGML_BACKEND_PATH",nullptr);
     VerifiedFiles files;
-    if(asr)files.Verify(root,asr_files,L"inference-verify-asr.cache",wire!=nullptr);
+    if(asr17b)files.Verify(root,asr_17b_files,L"inference-verify-asr17b.cache",wire!=nullptr);
+    else if(asr)files.Verify(root,asr_files,L"inference-verify-asr.cache",wire!=nullptr);
     else files.Verify(root,polish_files,L"inference-verify-polish.cache",wire!=nullptr);
     const std::string hints=wire?wire->hints:"";
-    auto backend=asr?LoadSpeech(root,hints):LoadPolish(root,hints,wire?&wire->cancelled:nullptr);
+    auto backend=asr?LoadSpeech(root,hints,wire?&wire->cancelled:nullptr,asr17b)
+                    :LoadPolish(root,hints,wire?&wire->cancelled:nullptr);
     auto response=backend->Probe();
     if(response.empty())throw std::runtime_error("probe");
     if(!wire) {std::printf("verified %s\n",response.c_str());return 0;}

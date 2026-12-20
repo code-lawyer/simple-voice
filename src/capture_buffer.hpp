@@ -37,6 +37,24 @@ class CaptureBuffer {
     return true;
   }
 
+  // Drain contiguous queued packets up to max_samples so catch-up bursts do
+  // not pay separate synchronous IPC round-trips for every 20 ms chunk.
+  bool ReadCoalesced(std::vector<std::int16_t>& block, std::size_t max_samples = 3200) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    ready_.wait(lock, [this] { return closed_ || !blocks_.empty(); });
+    if (blocks_.empty()) return false;
+    block = std::move(blocks_.front());
+    blocks_.pop_front();
+    queued_ -= block.size();
+    while (!blocks_.empty() && block.size() + blocks_.front().size() <= max_samples) {
+      const auto& next = blocks_.front();
+      block.insert(block.end(), next.begin(), next.end());
+      queued_ -= next.size();
+      blocks_.pop_front();
+    }
+    return true;
+  }
+
   void Close() {
     std::lock_guard<std::mutex> lock(mutex_);
     closed_ = true;

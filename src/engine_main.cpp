@@ -12,6 +12,7 @@
 #include "hotkey_dialog.hpp"
 #include "preferences_window.hpp"
 #include "recognition_text.hpp"
+#include "smart_correction.hpp"
 #include "worker_recognizer.hpp"
 #include "model_download.hpp"
 #include "data_backup.hpp"
@@ -69,6 +70,7 @@ constexpr UINT kPreparedMessage = WM_APP + 9;
 constexpr UINT kCaptureReadyMessage = WM_APP + 10;
 constexpr UINT kDownloadedMessage = WM_APP + 11;
 constexpr UINT kDeviceErrorMessage = WM_APP + 12;
+constexpr UINT kPolishedMessage = WM_APP + 13;
 constexpr UINT_PTR kInsertTimer = 1;
 constexpr UINT_PTR kAnchorTimer = 2;
 constexpr UINT_PTR kModelIdleTimer = 3;
@@ -376,6 +378,8 @@ class Engine {
   void BeginFinalize();
   void StartFinalizer();
   void PublishFinal(const std::string& final_text);
+  void StartAsyncPolish(std::uint64_t generation);
+  void StopPolishAsync();
 
   ConfirmBox box_;
   Session session_;
@@ -395,10 +399,13 @@ class Engine {
   std::wstring stopped_notice_;
   std::thread pipe_thread_;
   std::thread finalize_thread_;
+  std::thread polish_thread_;
   std::thread prepare_thread_;
   std::thread download_thread_;
   std::unique_ptr<Recognizer> prepared_;
-  std::string final_result_, final_error_, original_text_;
+  std::string final_result_, final_error_, original_text_, polished_result_;
+  bool polishing_ = false, polished_changed_ = false;
+  std::uint64_t polish_utterance_ = 0;
   bool preparing_=false, fake_=false;
   bool preload_on_activate_=true, preloading_=false;
   bool activating_model_=false,downloading_=false,download_ok_=false;
@@ -572,6 +579,7 @@ int Engine::Run(bool fake) {
     }
   }
   preferences_window_.Close();
+  StopPolishAsync();
   DiscardCapture();
   if (finalize_thread_.joinable()) finalize_thread_.join();
   if (prepare_thread_.joinable()) prepare_thread_.join();
@@ -654,6 +662,7 @@ void Engine::UpdateBox() {
   else if (session_.phase()==Phase::Listening && !capture_ready_) activity=L"正在连接麦克风";
   else if (waiting_for_model_) activity=session_.phase()==Phase::Finalizing?
       L"已停录 · 等待语音模型":L"正在收音 · 模型准备中";
+  else if (session_.phase()==Phase::Pending && polishing_) activity=L"正在润色";
   box_.SetActivity(std::move(activity));
   box_.SetRecordingProgress(static_cast<int>(recorded_samples_/kRecordingSampleRate));
   box_.SetAudioLevel(input_level_.load());
@@ -797,21 +806,60 @@ void Engine::BeginFinalize() {
 }
 
 void Engine::StartFinalizer() {
+  StopPolishAsync();
   // The finalizer owns the capture join and wake handle. A slow model request
   // must not prevent the UI thread from receiving Esc and terminating it.
   auto capture=std::move(capture_thread_);const auto wake=wake_;wake_=nullptr;
   const int generation=++finalize_generation_;
+  const bool defer_polish = !fake_ && !preferences_.direct_commit &&
+                            active_models_.smart_correction && active_models_.model == SpeechModel::Qwen3;
   final_result_.clear(); final_error_.clear();
-  finalize_thread_=std::thread([this,generation,wake,buffer=buffered_audio_,capture=std::move(capture),
+  finalize_thread_=std::thread([this,generation,defer_polish,wake,buffer=buffered_audio_,capture=std::move(capture),
                                 decoder=std::move(buffered_decode_thread_)]() mutable {
     if(capture.joinable())capture.join();
     if(wake)CloseHandle(wake);
     if(decoder.joinable())decoder.join();
     capture_ready_=false;input_level_=0;
-    try { if(recognizer_ && (!buffer || !buffer->discarded())) final_result_=recognizer_->Finalize(!incomplete_capture_); }
+    try {
+      if(recognizer_ && (!buffer || !buffer->discarded())) {
+        final_result_ = defer_polish ? recognizer_->FinalizeSpeech(!incomplete_capture_)
+                                     : recognizer_->Finalize(!incomplete_capture_);
+      }
+    }
     catch(...) { final_error_="转写失败"; }
-    PostBox(kFinalMessage,static_cast<WPARAM>(generation),0);
+    PostBox(kFinalMessage,static_cast<WPARAM>(generation),defer_polish ? 1 : 0);
   });
+}
+
+void Engine::StartAsyncPolish(std::uint64_t generation) {
+  StopPolishAsync();
+  if (!recognizer_ || !recognizer_->Healthy()) return;
+  polishing_ = true;
+  polish_utterance_ = generation;
+  polished_result_.clear();
+  polished_changed_ = false;
+  polish_thread_ = std::thread([this, generation] {
+    bool changed = false;
+    std::string result;
+    try {
+      if (recognizer_) result = recognizer_->PolishLast(&changed);
+    } catch (...) {
+      changed = false;
+    }
+    polished_result_ = std::move(result);
+    polished_changed_ = changed;
+    PostBox(kPolishedMessage, static_cast<WPARAM>(generation), 0);
+  });
+  UpdateBox();
+}
+
+void Engine::StopPolishAsync() {
+  polishing_ = false;
+  polish_utterance_ = 0;
+  if (polish_thread_.joinable()) {
+    if (recognizer_) recognizer_->CancelPolish();
+    polish_thread_.join();
+  }
 }
 
 void Engine::PublishFinal(const std::string& final_text) {
@@ -854,6 +902,7 @@ void Engine::PublishFinal(const std::string& final_text) {
 }
 
 void Engine::StartRecording(ClientId origin) {
+  StopPolishAsync();
   review_draft_.clear(); review_recognized_.clear();review_preview_.clear();
   review_preview_epoch_=0; review_short_retry_=false;
   draft_only_=false; original_text_.clear(); stop_client_=0;
@@ -905,7 +954,7 @@ void Engine::StartBufferedDecode() {
   buffered_decode_thread_=std::thread([this,generation=capture_generation_,buffer=buffered_audio_] {
     if(!ResetDecoder(generation)) {buffer->Discard(); return;}
     std::vector<std::int16_t> block;
-    while(buffer->Read(block)) {
+    while(buffer->ReadCoalesced(block)) {
       if(!FeedDecoder(block.data(),block.size(),generation)) {buffer->Discard();return;}
     }
     if(!buffer->discarded()) PostBox(kPartialMessage,generation,1);
@@ -927,6 +976,7 @@ void Engine::DiscardCapture() {
 }
 
 void Engine::CancelRecording() {
+  StopPolishAsync();
   review_draft_.clear(); review_recognized_.clear();review_preview_.clear(); review_preview_epoch_=0;
   ++capture_generation_; ++finalize_generation_; ++utterance_generation_;
   if(waiting_for_model_ && !preloading_ && !activating_model_) prepare_cancel_=true;
@@ -1067,6 +1117,7 @@ void Engine::OpenPreferences(int page) {
     if(!SaveModelSettings(model_settings_path_,next))return false;
     models_.smart_correction=next.smart_correction;
     if(session_.phase()==Phase::Idle && !preparing_ && !capture_thread_.joinable() && !finalize_thread_.joinable()) {
+      StopPolishAsync();
       recognizer_.reset();
     }
     return true;
@@ -1178,6 +1229,7 @@ std::wstring Engine::RestoreBackup(const std::wstring& folder) {
 }
 void Engine::EditPreview() {
   if(session_.phase()!=Phase::Pending || queued_start_) return;
+  StopPolishAsync();
   const auto generation=utterance_generation_;
   preview_editor_.Open(session_.box_text(),original_text_,[this,generation](std::string text){
     if(session_.phase()!=Phase::Pending || queued_start_ || generation!=utterance_generation_) return;
@@ -1217,6 +1269,7 @@ std::wstring Engine::Practice(int action) {
   if(action==1) {
     if(!practice_ || session_.phase()!=Phase::Pending || session_.box_text().empty())return L"请等待最终预览后再确认。";
     if(!mic_error_.empty())return L"请编辑预览";
+    StopPolishAsync();
     session_.Enter();std::string text;
     if(!session_.TakeCommit(&text))return L"文字尚未准备好。";
     session_.ConfirmInserted();std::string ignored;session_.TakeLexiconWrite(&ignored);
@@ -1335,6 +1388,7 @@ void Engine::PreloadModelIfIdle() {
 void Engine::BeginPrepare(const ModelSettings* requested,bool activate,bool for_capture) {
   if(preparing_ || finalize_thread_.joinable() || session_.phase()==Phase::Committing) return;
   if(!for_capture && (capture_thread_.joinable() || session_.can_finalize() || session_.phase()==Phase::Finalizing)) return;
+  StopPolishAsync();
   if(prepare_thread_.joinable()) prepare_thread_.join();
   preparing_=true; model_error_.clear();prepared_error_.clear();prepare_cancel_=false;
   loading_models_=ModelChoice(requested?*requested:models_);activating_model_=activate;
@@ -1368,9 +1422,10 @@ void Engine::BeginPrepare(const ModelSettings* requested,bool activate,bool for_
   });
 }
 void Engine::ReleaseIdleModel(ULONGLONG now) {
-  if(models_.idle_minutes>0 && recognizer_ && !preparing_ &&
+  if(models_.idle_minutes>0 && recognizer_ && !preparing_ && !polishing_ &&
      !capture_thread_.joinable() && !finalize_thread_.joinable() && session_.phase()==Phase::Idle &&
      now-model_last_used_>=static_cast<ULONGLONG>(models_.idle_minutes)*60000) {
+    StopPolishAsync();
     recognizer_.reset();model_notice_=preload_on_activate_?L"闲置模型已释放，下次切入轻音或录音时准备。":L"闲置模型已释放，下次录音时准备。";
   }
 }
@@ -1494,6 +1549,11 @@ void Engine::OnPipe(ClientId sender, const Message& message, bool resumed) {
       return;
     }
     commit_client_ = sender;
+    if (polishing_) {
+      polishing_ = false;
+      polish_utterance_ = 0;
+      if (recognizer_) recognizer_->CancelPolish();
+    }
     session_.Enter();
     PublishCommit();
     UpdateBox();
@@ -1681,10 +1741,36 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
     buffered_audio_.reset();
     last_final_ms_=GetTickCount64()-final_started_;model_last_used_=GetTickCount64();
     if(static_cast<int>(wparam)==finalize_generation_ && session_.phase()==Phase::Finalizing) {
-      if(final_error_.empty()) PublishFinal(final_result_);
-      else { mic_error_=final_error_; session_.RestorePending(session_.box_text()); UpdateBox(); PublishPhase(); }
+      if(final_error_.empty()) {
+        PublishFinal(final_result_);
+        if (lparam == 1 && session_.phase() == Phase::Pending && mic_error_.empty() &&
+            !final_result_.empty() && inference_status_.find("result=deferred") != std::string::npos &&
+            MayChangeTranscript(final_result_)) {
+          StartAsyncPolish(utterance_generation_);
+        }
+      } else { mic_error_=final_error_; session_.RestorePending(session_.box_text()); UpdateBox(); PublishPhase(); }
     }
     ResumeQueuedStart();
+    return 0;
+  }
+  if (message == kPolishedMessage) {
+    if (polish_thread_.joinable()) polish_thread_.join();
+    polishing_ = false;
+    model_last_used_ = GetTickCount64();
+    const auto gen = static_cast<std::uint64_t>(wparam);
+    if (gen == utterance_generation_ && gen == polish_utterance_ &&
+        session_.phase() == Phase::Pending && session_.box_text() == original_text_) {
+      if (recognizer_) inference_status_ = recognizer_->Diagnostics();
+      if (polished_changed_ && !polished_result_.empty() && polished_result_ != original_text_) {
+        review_preview_ = polished_result_;
+        session_.RestorePending(polished_result_);
+        UpdateBox();
+        PublishPhase();
+      } else {
+        UpdateBox();
+      }
+    }
+    polish_utterance_ = 0;
     return 0;
   }
   if (message == kPartialMessage) {
@@ -1783,6 +1869,7 @@ LRESULT Engine::OnMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
       return 0;
     }
     if(id==kRestoreCommand && session_.phase()==Phase::Pending && !original_text_.empty()) {
+      StopPolishAsync();
       review_preview_=original_text_;
       session_.RestorePending(original_text_);
       mic_error_=draft_only_ || HasUnknownSpeech(original_text_)?"待编辑":"";

@@ -3,6 +3,7 @@
 #include "place.hpp"
 #include "session.hpp"
 #include "settings.hpp"
+#include "ui_theme.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -63,11 +64,21 @@ class ConfirmBox {
   Phase phase_ = Phase::Pending;
   int recording_seconds_ = 0;
   int audio_level_ = 0;
+  float smoothed_level_ = 0.0f;
   bool can_restore_ = false;
   bool error_ = false;
   bool editable_error_ = false;
   bool uncertain_ = false;
   UINT dpi_ = 96;
+  UINT font_dpi_ = 0;
+  HFONT font_body_ = nullptr;
+  HFONT font_status_ = nullptr;
+  HFONT font_hint_ = nullptr;
+  UiCachedDib backbuffer_;
+  bool backbuffer_clean_ = false;
+  int held_height_ = 0;
+  ULONGLONG shrink_deadline_ = 0;
+  ULONGLONG last_accessible_ms_ = 0;
   Rect caret_{};
   Rect window_{};
   int scroll_ = 0;
@@ -86,9 +97,12 @@ class ConfirmBox {
   bool skin_loaded_ = false;
   bool dwm_chrome_ = false;
 
+  void EnsureFonts();
+  void ReleaseFonts();
+  RECT MeterRect(int width) const;
   std::wstring DisplayText() const;
   bool ShowInlineChips() const;
-  void UpdateAccessibleName();
+  void UpdateAccessibleName(bool force = false);
   void BuildChips(int width, int height);
   int HitChip(int x, int y) const;
   void Paint();

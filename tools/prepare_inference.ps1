@@ -28,6 +28,7 @@ function Get-InferenceResource($File) {
     $marker = Get-InferenceChildPath '.downloads/inference-retry.pending'
     [IO.File]::WriteAllText($marker,'pending')
     $options = @('--proto','=https','--proto-redir','=https','--fail','--location','--retry','2',
+                 '--user-agent','Mozilla/5.0 SimpleVoice/1.0',
                  '--connect-timeout','20','--max-time','1800','--max-filesize',"$($File.size)",'--progress-bar')
     & $nativeCurl @options --continue-at - --output $part $File.url
     if ($LASTEXITCODE -eq 33) {
@@ -63,9 +64,10 @@ function New-SpeechProbe([string]$Path) {
 }
 
 function Test-InferenceLoad([string]$Helper, [string]$Kind, [string]$Directory) {
+  $cliKind = if ($Kind -eq 'asr_17b') { 'asr17b' } else { $Kind }
   $info = New-Object Diagnostics.ProcessStartInfo
   $info.FileName = $Helper
-  $info.Arguments = $Kind + ' "' + $Directory + '"'
+  $info.Arguments = $cliKind + ' "' + $Directory + '"'
   $info.UseShellExecute = $false
   $info.CreateNoWindow = $true
   $info.RedirectStandardError = $true
@@ -108,7 +110,7 @@ function Install-InferencePack($Pack,[string]$Helper) {
   foreach ($file in $Pack.weights) {
     if (-not (Test-InferenceResource $file (Join-Path $destination $file.name))) { $installed = $false }
   }
-  if ($installed -and ($Pack.id -ne 'asr' -or [IO.File]::Exists((Join-Path $destination 'probe.pcm')))) {
+  if ($installed -and (($Pack.id -ne 'asr' -and $Pack.id -ne 'asr_17b') -or [IO.File]::Exists((Join-Path $destination 'probe.pcm')))) {
     Test-InferenceLoad $Helper $Pack.id $destination
     return
   }
@@ -140,7 +142,7 @@ function Install-InferencePack($Pack,[string]$Helper) {
       $verified = Get-InferenceResource $file
       Copy-Item -LiteralPath $verified -Destination (Join-Path $payload $file.name)
     }
-    if ($Pack.id -eq 'asr') { New-SpeechProbe (Join-Path $payload 'probe.pcm') }
+    if ($Pack.id -eq 'asr' -or $Pack.id -eq 'asr_17b') { New-SpeechProbe (Join-Path $payload 'probe.pcm') }
     Set-DownloadStatus "正在本机验证 $($Pack.id)…"
     Test-InferenceLoad $Helper $Pack.id $payload
     $Pack | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $payload 'verified-pack.json')
@@ -185,13 +187,23 @@ function Initialize-InferencePacks {
   try {
     $capacity = [int](& $helper capacity)
     if ($LASTEXITCODE) { throw 'Could not check hardware capabilities' }
-    Write-Host '本地语音资源按设备能力准备。显卡定稿约 633 MiB，智能纠错约 2.56 GiB。'
+    Write-Host '本地语音资源按设备能力准备。旗舰显卡识别（1.7B）约 1.44 GiB（轻量 0.6B 约 633 MiB），智能纠错（4B）约 2.56 GiB。'
     $transferFailed = $false
-    foreach ($pack in $manifest.inference) {
-      $flag = if ($pack.id -eq 'asr') { 1 } else { 2 }
+    $asrReady = $false
+    # Prefer flagship 1.7B ASR on GPUs with >= 2.6 GiB VRAM; fall back to 0.6B automatically.
+    $ordered = @()
+    foreach ($id in @('asr_17b','asr','polish')) {
+      $match = $manifest.inference | Where-Object { $_.id -eq $id }
+      if ($match) { $ordered += $match }
+    }
+    foreach ($pack in $ordered) {
+      if ($pack.id -eq 'asr' -and $asrReady) { continue }
+      $flag = if ($pack.id -eq 'asr_17b') { 4 } elseif ($pack.id -eq 'asr') { 1 } else { 2 }
       if (-not ($capacity -band $flag)) { Write-Host "Skipping $($pack.id) on this device."; continue }
-      try { Install-InferencePack $pack $helper }
-      catch {
+      try {
+        Install-InferencePack $pack $helper
+        if ($pack.id -eq 'asr_17b' -or $pack.id -eq 'asr') { $asrReady = $true }
+      } catch {
         if ($_.Exception.Message -like '*Download interrupted*') { $transferFailed = $true }
         Write-Output "$($pack.id) - $($_.Exception.Message)"
       }

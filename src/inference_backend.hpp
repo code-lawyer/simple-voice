@@ -12,7 +12,8 @@ class InferenceBackend {
   virtual std::string Probe()=0;
 };
 using Backend=std::unique_ptr<InferenceBackend>;
-Backend LoadSpeech(const std::filesystem::path& directory,const std::string& hints);
+Backend LoadSpeech(const std::filesystem::path& directory,const std::string& hints,
+                   volatile LONG* cancelled,bool is_17b=false);
 Backend LoadPolish(const std::filesystem::path& directory,const std::string& hints,volatile LONG* cancelled);
 
 inline HMODULE Library(const std::filesystem::path& directory,const wchar_t* file) {

@@ -22,11 +22,20 @@ class Speech final:public InferenceBackend {
   IMPORT(lib,transcribe_close);
   IMPORT(lib,transcribe_run);
   IMPORT(lib,transcribe_full_text);
+  IMPORT(lib,transcribe_set_abort_callback);
   transcribe_session* session=nullptr;
   std::filesystem::path root;
+  std::string model_name;
+  volatile LONG* cancelled=nullptr;
+  bool is_17b=false;
   std::vector<std::string> vocabulary;
   std::vector<const char*> names;
   std::vector<std::pair<uint64_t,transcribe_device_t>> devices;
+
+  static bool AbortCheck(void* userdata) {
+    auto* flag = static_cast<volatile LONG*>(userdata);
+    return flag != nullptr && InterlockedCompareExchange(flag, 0, 0) != 0;
+  }
 
   static constexpr size_t kCanonicalBuckets[] = {
       16000 * 2 + 8000,  // 2.5 s (40,000 samples)
@@ -62,20 +71,25 @@ class Speech final:public InferenceBackend {
       params.vocabulary=names.data();
       params.n_vocabulary=static_cast<int>(names.size());
     }
-    if(transcribe_run(session,data,samples,&params)!=TRANSCRIBE_OK)throw std::runtime_error("asr-run");
+    const auto status=transcribe_run(session,data,samples,&params);
+    if(status==TRANSCRIBE_ERR_ABORTED) return {};
+    if(status!=TRANSCRIBE_OK)throw std::runtime_error("asr-run");
     auto text=transcribe_full_text(session);
     return text?text:"";
   }
  public:
-  Speech(const std::filesystem::path& directory,const std::string& hints)
-      :lib(Library(directory,L"transcribe.dll")),root(directory) {
+  Speech(const std::filesystem::path& directory,const std::string& hints,volatile LONG* stop,bool flagship_17b)
+      :lib(Library(directory,L"transcribe.dll")),root(directory),
+       model_name(flagship_17b?asr_17b_files[0].name:asr_files[0].name),
+       cancelled(stop),is_17b(flagship_17b) {
     if(transcribe_init_backends(root.u8string().c_str())!=TRANSCRIBE_OK)throw std::runtime_error("asr-init");
+    const uint64_t min_vram=(is_17b?2400ull:1500ull)*1024*1024;
     for(int i=0;i<transcribe_device_count();++i) {
       auto device=transcribe_device_get(i);
       transcribe_device_info info;
       transcribe_device_info_init(&info);
       if(transcribe_device_get_info(device,&info)!=TRANSCRIBE_OK ||
-         info.device_type!=TRANSCRIBE_DEVICE_TYPE_GPU || info.memory_free<1500ull*1024*1024)continue;
+         info.device_type!=TRANSCRIBE_DEVICE_TYPE_GPU || info.memory_free<min_vram)continue;
       devices.emplace_back(info.memory_free,device);
     }
     if(devices.empty())throw std::runtime_error("no-discrete-device");
@@ -101,8 +115,9 @@ class Speech final:public InferenceBackend {
       transcribe_session_params_init(&params);
       params.n_threads=4;
       params.n_ctx=2048;
-      if(transcribe_open((root/asr_files[0].name).u8string().c_str(),&load,&params,&session)!=TRANSCRIBE_OK)
+      if(transcribe_open((root/model_name).u8string().c_str(),&load,&params,&session)!=TRANSCRIBE_OK)
         continue;
+      if(cancelled) transcribe_set_abort_callback(session, &Speech::AbortCheck, const_cast<LONG*>(cancelled));
       try {return CheckAudio();}
       catch(...) {failure=std::current_exception();transcribe_close(session);session=nullptr;}
     }
@@ -120,7 +135,7 @@ class Speech final:public InferenceBackend {
     std::vector<float> wave(pcm.size());
     for(size_t i=0;i<pcm.size();++i)wave[i]=pcm[i]/32768.f;
     try { Transcribe(wave.data(),static_cast<int>(wave.size()),true); } catch(...) {}
-    return "gpu";
+    return is_17b ? "gpu-1.7b" : "gpu";
   }
   std::string CheckAudio() {
     // Generated locally during preparation by Windows speech synthesis.
@@ -134,12 +149,13 @@ class Speech final:public InferenceBackend {
     // On a driver cache miss the other helper may still be compiling shaders.
     // Require a correct and fast repeat, with two bounded retries.
     bool fast=false;
+    const ULONGLONG speed_limit = is_17b ? 800 : 500;
     for(int trial=0;trial<4;++trial) {
       const auto start=GetTickCount64();
       auto text=Transcribe(wave.data(),static_cast<int>(wave.size()),true);
       if(text.find("你好")==std::string::npos && text.find("Hello")==std::string::npos &&
          text.find("hello")==std::string::npos)throw std::runtime_error("probe-transcript");
-      if(trial && GetTickCount64()-start<=500) { fast=true; break; }
+      if(trial && GetTickCount64()-start<=speed_limit) { fast=true; break; }
     }
     if(!fast)throw std::runtime_error("slow-asr");
     // Pre-warm all remaining canonical Vulkan encoder compute buckets during
@@ -154,7 +170,7 @@ class Speech final:public InferenceBackend {
       std::copy(wave.begin(), wave.begin() + copy_n, padded.begin());
       try { Transcribe(padded.data(), static_cast<int>(padded.size()), true); } catch(...) {}
     }
-    return "gpu";
+    return is_17b ? "gpu-1.7b" : "gpu";
   }
   std::string Run(const unsigned char* bytes,size_t length) override {
     if(!length || length%sizeof(float))return {};
@@ -164,6 +180,6 @@ class Speech final:public InferenceBackend {
   }
 };
 }
-Backend LoadSpeech(const std::filesystem::path& root,const std::string& hints) {
-  return std::make_unique<Speech>(root,hints);
+Backend LoadSpeech(const std::filesystem::path& root,const std::string& hints,volatile LONG* cancelled,bool is_17b) {
+  return std::make_unique<Speech>(root,hints,cancelled,is_17b);
 }

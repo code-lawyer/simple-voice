@@ -46,7 +46,7 @@ const wchar_t* SpeechModelLabel(SpeechModel m) {
 }
 const wchar_t* SpeechModelDescription(SpeechModel m) {
   switch(m) {
-    case SpeechModel::Qwen3:return L"适合中英混说和英文术语。内置模型会在可用时自动使用显卡加速识别。";
+    case SpeechModel::Qwen3:return L"适合中英混说和英文术语。独显自动启用 Qwen3-ASR 1.7B 旗舰加速（小显存自动回落 0.6B）与实时预览。";
     case SpeechModel::SenseVoice:return L"适合日常普通话短句，定稿较快、内存占用较低。也支持英语、粤语、日语和韩语。";
     case SpeechModel::Whisper:return L"多语言备选。不同语言的速度和准确度取决于本机表现。";
     case SpeechModel::ChineseLegacy:return L"保留旧版中文优先方案，不适合英语或中英混说。";

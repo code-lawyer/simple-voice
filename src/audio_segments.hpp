@@ -14,6 +14,7 @@ class SpeechPause {
   static constexpr std::size_t rate=16000,frame=rate/50,tail=rate/5;
   static constexpr std::size_t early_limit=7*rate/2,short_limit=6*rate;
   static constexpr std::size_t split_silence=rate*3/5,segment_limit=15*rate;
+  explicit SpeechPause(std::size_t min_split_silence = split_silence) : min_split_silence_(min_split_silence) {}
   // GPU and CPU receive the same bounded segment, including the final segment
   // of a longer recording. The shorter limit only applies to early silence.
   static constexpr bool CanAccelerate(std::size_t samples) {
@@ -72,7 +73,7 @@ class SpeechPause {
       if(!IsQuietFrame(pcm.data()+cursor_,frame,true)) {
         // A resumed phrase confirms the earlier pause. Give short phrases and
         // brief hesitations their full joint context until the actual stop.
-        if(!pending_cut_ && last_sound_>=short_limit && cursor_-last_sound_>=split_silence) {
+        if(!pending_cut_ && last_sound_>=short_limit && cursor_-last_sound_>=min_split_silence_) {
           pending_cut_=last_sound_+tail;
           resumed_at_=cursor_;
         }
@@ -110,6 +111,17 @@ class SpeechPause {
     return !pending_cut_ && last_sound_>=rate*5/2 && last_sound_+quiet<early_limit &&
            cursor_>=last_sound_+quiet ? last_sound_+quiet : 0;
   }
+  bool HasSound() const { return last_sound_ > 0; }
+  std::size_t LastSound() const { return last_sound_; }
+  std::size_t QuietTailSamples() const { return last_sound_ && cursor_ > last_sound_ ? cursor_ - last_sound_ : 0; }
+  bool QuietSlice(const std::vector<std::int16_t>& pcm, std::size_t from) {
+    if (from >= pcm.size()) return true;
+    for (std::size_t pos = from; pos < pcm.size(); pos += frame) {
+      const auto n = std::min(frame, pcm.size() - pos);
+      if (!IsQuietFrame(pcm.data() + pos, n, false)) return false;
+    }
+    return true;
+  }
   bool QuietRemainder(const std::vector<std::int16_t>& pcm) {
     return cursor_==pcm.size() || IsQuietFrame(pcm.data()+cursor_,pcm.size()-cursor_,false);
   }
@@ -121,6 +133,7 @@ class SpeechPause {
     return false;
   }
  private:
+  std::size_t min_split_silence_=split_silence;
   std::size_t cursor_=0,last_sound_=0,pending_cut_=0,resumed_at_=0;
   double noise_rms_=0.0, speech_peak_rms_=0.0, max_rms_=0.0;
   unsigned noise_frames_=0;
